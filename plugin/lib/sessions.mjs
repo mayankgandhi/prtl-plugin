@@ -5,7 +5,7 @@
 // the name up) and watched as a hint to look sooner. With none of those files everything still works, more slowly.
 import { mkdirSync, readFileSync, watch } from "node:fs";
 import { homedir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, dirname, join, relative, resolve } from "node:path";
 
 export const sessionsDir = () => join(process.env.CLAUDE_CONFIG_DIR ?? join(homedir(), ".claude"), "sessions");
 
@@ -16,6 +16,33 @@ const readJson = (p) => {
     return null;
   }
 };
+
+/**
+ * The repository a folder is part of, so a worktree counts as its repo: `root` is the main checkout, `home` the same
+ * folder inside it (…/wt/apps/web → …/repo/apps/web). Null outside git, and for a repository that is your whole home
+ * folder (dotfiles). A submodule is a repository of its own. Reads .git only, never runs git.
+ */
+export function repoOf(cwd, userHome = homedir()) {
+  if (!String(cwd ?? "").startsWith("/")) return null;
+  for (let top = resolve(cwd); top !== userHome && top !== dirname(top); top = dirname(top)) {
+    const dotGit = join(top, ".git");
+    let pointer;
+    try {
+      pointer = readFileSync(dotGit, "utf8");
+    } catch (e) {
+      if (e.code === "EISDIR") return { root: top, home: resolve(cwd) }; // the main checkout
+      if (e.code === "ENOENT" || e.code === "ENOTDIR") continue;
+      return null; // macOS privacy, or a folder we can't read
+    }
+    // A worktree's .git is a file: "gitdir: <repo>/.git/worktrees/<name>".
+    const common = /^gitdir: (.+?)\/worktrees\/[^/]+\/?\s*$/.exec(pointer)?.[1];
+    if (!common) return { root: top, home: resolve(cwd) };
+    const at = resolve(top, common);
+    const root = basename(at) === ".git" ? dirname(at) : at.replace(/\.git$/, "");
+    return { root, home: join(root, relative(top, resolve(cwd))) };
+  }
+  return null;
+}
 
 /**
  * The request a session belongs to, from runs.json: by its folder or its id, as the hooks see it (prtl.mjs detectRun).

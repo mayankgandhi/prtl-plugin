@@ -21,6 +21,7 @@ import { homedir, hostname } from "node:os";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
+import { repoOf } from "./sessions.mjs";
 
 const CONFIG_DIR = process.env.PRTL_CONFIG_DIR ?? join(homedir(), ".config", "prtl");
 /**
@@ -37,7 +38,7 @@ const MAX_HOOK_WAIT_S = 570; // Elicitation and Prtl requests; Claude Code gives
 const LONG_WAIT_S = 86400 - 60;
 const AT_MAC_IDLE_S = 120; // touched more recently than this: you're at the Mac, so the phone isn't buzzed yet
 // Kept here, not read from plugin.json: the launchd copy of this file runs alone (plugin/test checks they match).
-const PLUGIN_VERSION = "0.3.0";
+const PLUGIN_VERSION = "0.3.1";
 const CONTRACT = 2;
 const CLIENT_HEADER = `plugin/${PLUGIN_VERSION} contract/${CONTRACT}`;
 
@@ -720,7 +721,7 @@ async function chatEvent(cfg, input, body, timeoutMs = 4000) {
     const sid = safeId(input.session_id);
     if (!sid) return;
     // `at`: when it happened here. Hooks run side by side, so events can reach Prtl out of order.
-    await http(cfg, "POST", `/v1/macs/sessions/${sid}/events`, { ...body, at: HOOK_AT, cwd: input.cwd ?? "", ...(input.branch ? { branch: input.branch } : {}) }, { timeoutMs }).catch((e) => log("session event error", body.kind, e.message));
+    await http(cfg, "POST", `/v1/macs/sessions/${sid}/events`, { ...body, at: HOOK_AT, cwd: input.cwd ?? "", ...repoOf(input.cwd), ...(input.branch ? { branch: input.branch } : {}) }, { timeoutMs }).catch((e) => log("session event error", body.kind, e.message));
   } catch (e) {
     log("chat event error", body?.kind, e?.message ?? String(e));
   }

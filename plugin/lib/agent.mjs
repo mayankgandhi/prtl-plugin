@@ -36,7 +36,7 @@ import { basename, join, resolve, dirname } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { looseRoot } from "./legacy-install.mjs";
 import { copyDriver, dropOffer, endPreviews, livePreviews, openPreview, reapPreviews } from "./live.mjs";
-import { liveSessions, watchSessions } from "./sessions.mjs";
+import { liveSessions, repoOf, watchSessions } from "./sessions.mjs";
 import { adoptCheckpoint, awakeKeeper, checkpointSaved, fingerprint, macFacts, makeCheckpoint, wakeMac, watchSleep } from "./team.mjs";
 
 const CONFIG_DIR = process.env.PRTL_CONFIG_DIR ?? join(homedir(), ".config", "prtl");
@@ -139,6 +139,7 @@ function run(cmd, args, opts = {}) {
 // Looking inside these makes macOS show a privacy prompt, and the read blocks until someone answers it: the agent
 // would sit offline with nobody at the Mac. Folders here are offered without a look; the first request asks instead.
 const PROTECTED = ["Desktop", "Documents", "Downloads", "Library/Mobile Documents"].map((d) => join(homedir(), d) + "/");
+const guarded = (path) => PROTECTED.some((p) => (path + "/").startsWith(p));
 
 function trustedFolders() {
   const d = readJson(join(homedir(), ".claude.json"), {});
@@ -150,6 +151,19 @@ function trustedFolders() {
       if (path + "/" !== prot) out.push({ path, name: basename(path), branch: null });
       continue;
     }
+    // A worktree is part of its repository: that's what's offered.
+    const root = repoOf(path)?.root;
+    if (root && root !== path && statSync(join(path, ".git"), { throwIfNoEntry: false })?.isFile()) {
+      add(root);
+      continue;
+    }
+    add(path);
+  }
+  return out.sort((a, b) => a.name.localeCompare(b.name));
+
+  function add(path) {
+    if (out.some((f) => f.path === path)) return;
+    if (guarded(path + "/")) return void out.push({ path, name: basename(path), branch: null }); // a worktree's repo: no look
     let branch = null;
     let isGit = false;
     try {
@@ -162,7 +176,6 @@ function trustedFolders() {
     }
     if (isGit) out.push({ path, name: basename(path), branch });
   }
-  return out.sort((a, b) => a.name.localeCompare(b.name));
 }
 
 /** Whether you've told Claude Code it may work in `path`: trusted itself, or inside a trusted folder (read-only look). */
@@ -1047,7 +1060,9 @@ async function sendSessions(cfg) {
     const bgRuns = Object.fromEntries(Object.entries(state.runs).flatMap(([id, r]) => [...(r.bg_ids ?? []), r.bg_id].filter(Boolean).map((bg) => [bg, id])));
     const all = liveSessions(JSON.parse(await stdout(claudeBin(), ["agents", "--json", "--all"], { timeout: 20_000 })), { runs: readJson(RUNS_MAP, {}), cleared: readJson(CLEARED, {}), bgRuns });
     if (!all) return;
-    const list = (await sharesSessions(cfg)) ? all : all.filter((s) => s.run_id);
+    // Which repository each is in, so a worktree's chat is filed with its project. Not for folders macOS guards: the
+    // look would block on a privacy prompt. Their own hooks say it (prtl.mjs).
+    const list = ((await sharesSessions(cfg)) ? all : all.filter((s) => s.run_id)).map((s) => (guarded(s.cwd) ? s : { ...s, ...repoOf(s.cwd) }));
     key = JSON.stringify(list);
     if (!forced && key === sessionsSent.key && Date.now() - sessionsSent.at < SESSIONS_AGAIN_MS) return;
     // `sessions` is what a server from before the full list reads.
@@ -1699,6 +1714,7 @@ export async function cli(cmd, args) {
       let repo = null;
       try {
         top = execFileSync("git", ["-C", folder, "rev-parse", "--show-toplevel"], { encoding: "utf8" }).trim();
+        top = repoOf(top)?.root ?? top; // run inside a worktree: the project is the repository
         repo = await remoteOf(top);
       } catch {
         console.error(`Note: ${folder} isn't a git repository. Requests need git (each runs in its own worktree); page changes still work.`);
