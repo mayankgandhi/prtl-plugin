@@ -1,0 +1,88 @@
+<!doctype html>
+<!--
+  A Prtl canvas starter. Copy it, keep the parts you need, and send it as a `canvas` block.
+  - It reads only the Look's --look-* variables (Prtl sets them; a Look change restyles it in place).
+  - It sizes itself at 393 px wide; Prtl sizes the frame to its height.
+  - Everything is inline: no network. Images are prtl:<ref> (with the Claude Code plugin, local paths upload).
+  - Tapping a variant pre-selects its option card with window.prtl.pick; only the person presses Send.
+  Option ids below ("roomy", "compact") must match the ask's options. On a decide page use prtl.pick(question, option).
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  :root { color-scheme: light dark; }
+  body {
+    margin: 0;
+    padding: calc(var(--look-unit) * 4);
+    max-width: 393px;
+    background: var(--look-page);
+    color: var(--look-ink);
+    font: var(--look-body) / 1.45 var(--look-font-text);
+  }
+  h1 {
+    margin: 0 0 calc(var(--look-unit) * 3);
+    font-family: var(--look-font-title);
+    font-weight: var(--look-title-weight);
+    font-size: calc(var(--look-body) * var(--look-scale));
+  }
+  .variants { display: grid; grid-template-columns: 1fr 1fr; gap: calc(var(--look-unit) * 3); }
+  button.variant {
+    all: unset;
+    box-sizing: border-box;
+    cursor: pointer;
+    display: grid;
+    gap: calc(var(--look-unit) * 2);
+    padding: calc(var(--look-unit) * 2);
+    border-radius: var(--look-corner);
+    background: var(--look-surface);
+    border: 1px solid var(--look-line);
+    transition: border-color var(--look-duration) var(--look-ease), transform var(--look-duration) var(--look-ease);
+  }
+  button.variant:focus-visible { outline: 2px solid var(--look-accent); outline-offset: 2px; }
+  button.variant[aria-pressed="true"] { border-color: var(--look-accent); transform: translateY(-2px); }
+  .card { height: 56px; border-radius: calc(var(--look-corner) / 2); background: var(--look-line); }
+  .compact .card { height: 32px; }
+  .label { font-weight: var(--look-title-weight); }
+  .hint { color: var(--look-muted); font-size: calc(var(--look-body) / var(--look-scale)); }
+  @media (prefers-reduced-motion: reduce) {
+    button.variant { transition: border-color 150ms linear; transform: none !important; }
+  }
+</style>
+</head>
+<body>
+  <h1>Two densities, live</h1>
+  <div class="variants">
+    <button class="variant roomy" data-option="roomy" aria-pressed="false">
+      <div class="card"></div><div class="card"></div>
+      <span class="label">Roomy</span>
+      <span class="hint">Pictures read at a glance</span>
+    </button>
+    <button class="variant compact" data-option="compact" aria-pressed="false">
+      <div class="card"></div><div class="card"></div><div class="card"></div>
+      <span class="label">Compact</span>
+      <span class="hint">More per screen</span>
+    </button>
+  </div>
+<script>
+  (function () {
+    var QUESTION = null; // on a decide page, the question id, e.g. "density"
+    var buttons = Array.prototype.slice.call(document.querySelectorAll("[data-option]"));
+    function picked(selection) {
+      var list = (selection && selection[QUESTION || "_"]) || [];
+      buttons.forEach(function (b) { b.setAttribute("aria-pressed", list.indexOf(b.dataset.option) >= 0 ? "true" : "false"); });
+    }
+    buttons.forEach(function (b) {
+      b.addEventListener("click", function () {
+        if (!window.prtl) return; // opened outside Prtl: nothing to pick
+        if (QUESTION) window.prtl.pick(QUESTION, b.dataset.option);
+        else window.prtl.pick(b.dataset.option);
+      });
+    });
+    // Called now, on every change of the person's picks, and when the Look changes (the CSS restyles by itself).
+    if (window.prtl) window.prtl.on(picked);
+  })();
+</script>
+</body>
+</html>

@@ -1,0 +1,18 @@
+// !$*UTF8*$!
+{
+ archiveVersion = 1; classes = {}; objectVersion = 77;
+ objects = {
+  D00000000000000000000001 = {isa = PBXProject; attributes = {LastUpgradeCheck = 2700;}; buildConfigurationList = D00000000000000000000010; compatibilityVersion = "Xcode 16.0"; developmentRegion = en; hasScannedForEncodings = 0; knownRegions = (en, Base); mainGroup = D00000000000000000000002; productRefGroup = D00000000000000000000003; projectDirPath = ""; projectRoot = ""; targets = (D00000000000000000000005); };
+  D00000000000000000000002 = {isa = PBXGroup; children = (D00000000000000000000004, D00000000000000000000003); sourceTree = "<group>"; };
+  D00000000000000000000003 = {isa = PBXGroup; children = (D00000000000000000000006); name = Products; sourceTree = "<group>"; };
+  D00000000000000000000004 = {isa = PBXFileSystemSynchronizedRootGroup; path = Driver; sourceTree = "<group>"; };
+  D00000000000000000000006 = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = Driver.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+  D00000000000000000000005 = {isa = PBXNativeTarget; buildConfigurationList = D00000000000000000000011; buildPhases = (D00000000000000000000007); buildRules = (); dependencies = (); fileSystemSynchronizedGroups = (D00000000000000000000004); name = Driver; productName = Driver; productReference = D00000000000000000000006; productType = "com.apple.product-type.bundle.ui-testing"; };
+  D00000000000000000000007 = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+  D00000000000000000000010 = {isa = XCConfigurationList; buildConfigurations = (D00000000000000000000012); defaultConfigurationIsVisible = 0; defaultConfigurationName = Debug; };
+  D00000000000000000000011 = {isa = XCConfigurationList; buildConfigurations = (D00000000000000000000013); defaultConfigurationIsVisible = 0; defaultConfigurationName = Debug; };
+  D00000000000000000000012 = {isa = XCBuildConfiguration; buildSettings = {SDKROOT = iphoneos; IPHONEOS_DEPLOYMENT_TARGET = 17.0; SWIFT_VERSION = 5.0; ONLY_ACTIVE_ARCH = YES; SWIFT_OPTIMIZATION_LEVEL = "-O"; }; name = Debug; };
+  D00000000000000000000013 = {isa = XCBuildConfiguration; buildSettings = {PRODUCT_BUNDLE_IDENTIFIER = ai.getprtl.driver; PRODUCT_NAME = "$(TARGET_NAME)"; GENERATE_INFOPLIST_FILE = YES; TARGETED_DEVICE_FAMILY = "1,2"; CODE_SIGN_STYLE = Automatic; }; name = Debug; };
+ };
+ rootObject = D00000000000000000000001;
+}

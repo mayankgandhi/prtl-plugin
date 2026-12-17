@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "prtl": {
+      "command": "node",
+      "args": ["${CLAUDE_PLUGIN_ROOT}/lib/prtl.mjs", "mcp"]
+    }
+  }
+}

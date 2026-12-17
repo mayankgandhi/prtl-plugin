@@ -1,0 +1,11 @@
+{
+  "name": "prtl-local",
+  "owner": { "name": "Mayank" },
+  "plugins": [
+    {
+      "name": "prtl",
+      "source": "./plugin",
+      "description": "Answer Claude Code's questions and permission prompts from your phone, and send pages instead of copy-paste."
+    }
+  ]
+}

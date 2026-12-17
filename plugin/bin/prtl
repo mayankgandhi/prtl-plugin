@@ -1,0 +1,4 @@
+#!/bin/sh
+# Prtl CLI: pair this Mac, upload screenshots, send asks.
+dir=$(cd "$(dirname "$0")" && pwd -P)
+exec node "$dir/../lib/prtl.mjs" "$@"

@@ -1,0 +1,32 @@
+{
+  "hooks": {
+    "PermissionRequest": [
+      { "hooks": [{ "type": "command", "command": "node \"${CLAUDE_PLUGIN_ROOT}/lib/prtl.mjs\" hook PermissionRequest", "timeout": 86400 }] }
+    ],
+    "Stop": [
+      { "hooks": [
+        { "type": "command", "command": "node \"${CLAUDE_PLUGIN_ROOT}/lib/prtl.mjs\" hook Stop", "timeout": 600 },
+        { "type": "command", "command": "node \"${CLAUDE_PLUGIN_ROOT}/lib/prtl.mjs\" hook StopWait", "timeout": 86400, "asyncRewake": true }
+      ] }
+    ],
+    "Elicitation": [
+      { "hooks": [{ "type": "command", "command": "node \"${CLAUDE_PLUGIN_ROOT}/lib/prtl.mjs\" hook Elicitation", "timeout": 600 }] }
+    ],
+    "Notification": [
+      { "hooks": [{ "type": "command", "command": "node \"${CLAUDE_PLUGIN_ROOT}/lib/prtl.mjs\" hook Notification", "timeout": 10, "async": true }] }
+    ],
+    "PostToolUse": [
+      { "hooks": [{ "type": "command", "command": "node \"${CLAUDE_PLUGIN_ROOT}/lib/inbox.mjs\"", "timeout": 5 }] },
+      { "hooks": [{ "type": "command", "command": "node \"${CLAUDE_PLUGIN_ROOT}/lib/prtl.mjs\" hook PostToolUse", "timeout": 10, "async": true }] }
+    ],
+    "UserPromptSubmit": [
+      { "hooks": [{ "type": "command", "command": "node \"${CLAUDE_PLUGIN_ROOT}/lib/prtl.mjs\" hook UserPromptSubmit", "timeout": 10, "async": true }] }
+    ],
+    "SessionStart": [
+      { "hooks": [{ "type": "command", "command": "node \"${CLAUDE_PLUGIN_ROOT}/lib/prtl.mjs\" hook SessionStart", "timeout": 10 }] }
+    ],
+    "SessionEnd": [
+      { "hooks": [{ "type": "command", "command": "node \"${CLAUDE_PLUGIN_ROOT}/lib/prtl.mjs\" hook SessionEnd", "timeout": 5 }] }
+    ]
+  }
+}

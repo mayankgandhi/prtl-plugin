@@ -1,0 +1,7 @@
+{
+  "name": "prtl",
+  "version": "0.3.0",
+  "description": "Answer Claude Code's questions and permission prompts from your phone or the terminal, and send pages (JSON, tables, diffs, screenshots) for typed answers instead of copy-paste.",
+  "author": { "name": "Mayank" },
+  "keywords": ["prtl", "phone", "away", "approvals", "human-in-the-loop"]
+}
