@@ -15,7 +15,7 @@ import { fileURLToPath } from "node:url";
 
 const configDir = () => process.env.PRTL_CONFIG_DIR ?? join(homedir(), ".config", "prtl");
 
-/** Takes the waiting messages for a session, oldest first: {text, seqs} or null. */
+/** Takes the waiting messages for a session, oldest first: {text, seqs, from} or null. from: "lead" when they're all the project's coordinator's. */
 export function takeInbox(sessionId, cwd, dir = configDir()) {
   if (typeof sessionId !== "string" || !/^[A-Za-z0-9_-]{1,100}$/.test(sessionId)) return null;
   const inbox = join(dir, "inbox");
@@ -61,15 +61,16 @@ export function takeInbox(sessionId, cwd, dir = configDir()) {
     for (const seq of seqs) writeFileSync(join(inbox, "delivered", `${sessionId}-${seq}.json`), JSON.stringify({ session_id: sessionId, event_seq: seq, at: new Date().toISOString() }));
   } catch {}
   if (!lines.length) return null;
-  return { text: lines.join("\n"), seqs };
+  return { text: lines.join("\n"), seqs, from: entries.every((e) => e.from === "lead") ? "lead" : "owner" };
 }
 
 /** The hook's stdout for a taken message. Written as the owner's words, factual, under the 10 000-character cap. */
-export function contextFor(text) {
+export function contextFor(text, from = "owner") {
+  const who = from === "lead" ? "This came through Prtl while you were working." : "The owner sent this from Prtl while you were working (their words):";
   return {
     hookSpecificOutput: {
       hookEventName: "PostToolUse",
-      additionalContext: `The owner sent this from Prtl while you were working (their words): ${text}`.slice(0, 9500),
+      additionalContext: `${who} ${text}`.slice(0, 9500),
     },
   };
 }
@@ -80,7 +81,7 @@ function main() {
     input = JSON.parse(readFileSync(0, "utf8") || "{}");
   } catch {}
   const got = takeInbox(input.session_id, input.cwd);
-  if (got?.text) process.stdout.write(JSON.stringify(contextFor(got.text)));
+  if (got?.text) process.stdout.write(JSON.stringify(contextFor(got.text, got.from)));
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

@@ -8,6 +8,7 @@
 //            claude --bg -n <name> [--model] [--effort] [--permission-mode] --append-system-prompt <brief> <request>
 //            (or claude --bg --resume <session> for a terminal session that became a request, or, for a chat with no
 //            project, claude --bg in a new empty folder under ~/Prtl)
+//   end      a terminal session: claude stop <id> in the background, else SIGTERM to its process (conversation kept)
 //   reply    claude stop <id>, then claude --bg --resume <session> <your reply>
 //   inject   queue a message in inbox/<session>/<seq>.json: the session's hook hands it over at its next step
 //   inspect  the worktree's diff against its base and its pull request;  merge  gh pr merge;  remove_rule
@@ -51,7 +52,7 @@ const LABEL = "live.chance.prtl.agent";
 const PLIST = join(homedir(), "Library", "LaunchAgents", `${LABEL}.plist`);
 const COPY = join(CONFIG_DIR, "agent.mjs");
 /** 3: runs chats with no project (cmd.loose), which the server asks for before it sends one. 4: live previews, moving chats. 5: the full list of sessions. */
-const VERSION = "5";
+const VERSION = "6";
 /**
  * Where chats with no project get their folders: ~/Prtl/prtl-<id>. Outside the folders macOS guards, and one folder
  * for all of them, because Claude Code works only in folders you trusted: trusting this one once covers those inside it.
@@ -239,6 +240,21 @@ async function heldByNewChat(bg) {
   }
 }
 
+const END_STALE_MS = 10 * 60_000;
+
+/** Did the process end? Waits a few seconds for it to tidy up. */
+async function gone(pid) {
+  for (let i = 0; i < 50; i++) {
+    try {
+      process.kill(pid, 0);
+    } catch {
+      return true;
+    }
+    await sleep(200);
+  }
+  return false;
+}
+
 function parseBgId(out) {
   return /backgrounded\s*·\s*([0-9a-f]{6,})/i.exec(out)?.[1] ?? null;
 }
@@ -265,6 +281,23 @@ function optionFlags(options) {
   if (MODES.has(o.permission_mode)) flags.push("--permission-mode", o.permission_mode);
   return flags;
 }
+
+/**
+ * A project's coordinator (the server's lead.ts) may look, and do nothing else here: no edits, no commands, no other
+ * MCP servers. What it can do goes through Prtl's own tools, which the server gives only to it.
+ */
+function leadFlags(options) {
+  const lib = dirname(fileURLToPath(import.meta.url));
+  const env = process.env.PRTL_CONFIG_DIR ? { env: { PRTL_CONFIG_DIR: process.env.PRTL_CONFIG_DIR } } : {};
+  return [
+    ...optionFlags({ ...(options ?? {}), permission_mode: null }),
+    "--permission-mode", "default",
+    "--tools", "Read,Grep,Glob,AskUserQuestion",
+    "--allowedTools", "Read,Grep,Glob,mcp__prtl",
+    "--strict-mcp-config", "--mcp-config", JSON.stringify({ mcpServers: { prtl: { command: process.execPath, args: [join(lib, "prtl.mjs"), "mcp"], ...env } } }),
+  ];
+}
+const flagsFor = (cmd, options) => (cmd.kind === "lead" ? leadFlags(options) : optionFlags(options));
 
 const git = (cwd, ...a) => stdout("git", ["-C", cwd, ...a], { maxBuffer: 64 * 1024 * 1024 });
 const gitOk = (cwd, ...a) => git(cwd, ...a).then(() => true, () => false);
@@ -402,6 +435,29 @@ async function makeWorktree(top, wt, options) {
   return { path, branch, created: true, newBranch };
 }
 
+/**
+ * The coordinator's folder: the default branch as it is now, on no branch of its own (it never commits). Looked at
+ * again before each of its turns, so what it reads is what's there today.
+ */
+async function leadWorktree(top, wt) {
+  const path = join(top, ".claude", "worktrees", wt);
+  const base = await defaultBranch(top);
+  if (base) await stdout("git", ["-C", top, "fetch", "origin", base], { timeout: 15_000 }).catch((e) => log("fetch", base, e.message));
+  const start = base ? await refFor(top, base) : "HEAD";
+  if (existsSync(path)) {
+    await git(path, "checkout", "--detach", "--quiet", start).catch((e) => log("coordinator checkout", e.message));
+    return { path, branch: null, created: false, newBranch: false };
+  }
+  mkdirSync(dirname(path), { recursive: true });
+  await git(top, "worktree", "prune").catch(() => {});
+  try {
+    await git(top, "worktree", "add", "--detach", path, start);
+  } catch (e) {
+    throw new Error(`Couldn't make the worktree: ${(e.text ?? e.message).split("\n")[0]}`);
+  }
+  return { path, branch: null, created: true, newBranch: false };
+}
+
 async function dropWorktree(top, made, wt) {
   if (!made?.created) return;
   await git(top, "worktree", "remove", "--force", "--force", made.path).catch(() => {});
@@ -473,8 +529,9 @@ const HANDLERS = {
     }
     const wt = worktreeName(cmd.run_id);
     const name = cmd.name ?? cmd.title ?? "Prtl request";
-    const flags = optionFlags(cmd.options);
-    const owner = { run_id: cmd.run_id, project: p.slug ?? null, project_name: p.name ?? null, at: new Date().toISOString() };
+    const lead = cmd.kind === "lead";
+    const flags = flagsFor(cmd, cmd.options);
+    const owner = { run_id: cmd.run_id, project: p.slug ?? null, project_name: p.name ?? null, ...(lead ? { kind: "lead" } : {}), at: new Date().toISOString() };
 
     // A terminal session that became a request: continue it where it ran. Its hooks see it as a run through _sessions.
     if (resume) {
@@ -506,7 +563,7 @@ const HANDLERS = {
     // Every request gets its own worktree, even a page change: it's how the session's hooks know it's a request.
     let made;
     try {
-      made = await makeWorktree(top, wt, cmd.options);
+      made = lead ? await leadWorktree(top, wt) : await makeWorktree(top, wt, cmd.options);
     } catch (e) {
       return { ok: false, error: e.message };
     }
@@ -517,6 +574,8 @@ const HANDLERS = {
       await dropWorktree(top, made, wt);
       return { ok: false, error: e.message };
     }
+    // A coordinator starting over: the session it had here must not go on beside the new one.
+    if (lead && state.runs[cmd.run_id]?.bg_id) await run(claudeBin(), ["stop", state.runs[cmd.run_id].bg_id]).catch(() => {});
     mapRun(wt, owner);
     let out;
     try {
@@ -532,10 +591,10 @@ const HANDLERS = {
       await dropWorktree(top, made, wt);
       return { ok: false, error: `Claude Code said: ${out.slice(0, 300)}` };
     }
-    state.runs[cmd.run_id] = { bg_id: bg, session_id: null, cwd: made.path, project: p, status: "working", started_at: Date.now(), options: cmd.options ?? null, checkpoint: cmd.checkpoint === true };
+    state.runs[cmd.run_id] = { bg_id: bg, session_id: null, cwd: made.path, project: p, status: "working", started_at: Date.now(), options: cmd.options ?? null, checkpoint: cmd.checkpoint === true, ...(lead ? { kind: "lead" } : {}) };
     saveState();
     log("started", cmd.run_id, bg, made.path);
-    return { ok: true, bg_id: bg, worktree: made.path, branch: made.branch ?? (await currentBranch(made.path)) };
+    return { ok: true, bg_id: bg, worktree: made.path, branch: lead ? null : (made.branch ?? (await currentBranch(made.path))) };
   },
 
   async reply(cfg, cmd) {
@@ -543,6 +602,14 @@ const HANDLERS = {
     const bg = cmd.bg_id ?? r.bg_id;
     if (bg && !(await heldByNewChat(bg))) await run(claudeBin(), ["stop", bg]).catch(() => {}); // already stopped is fine (this is also "interrupt now")
     const cwd = cmd.cwd ?? r.cwd;
+    if (cmd.kind === "lead") {
+      // These words come with this turn: they mustn't reach it a second time from the inbox.
+      if (/^[A-Za-z0-9_-]{1,100}$/.test(cmd.session_id ?? "")) for (const seq of Array.isArray(cmd.drop_inbox) ? cmd.drop_inbox : []) if (Number.isInteger(seq)) rmSync(join(INBOX, cmd.session_id, `${seq}.json`), { force: true });
+      // Each turn is a new background session of the same conversation: the last one goes from Claude Code's list.
+      const top = cwd && existsSync(cwd) ? await git(cwd, "rev-parse", "--path-format=absolute", "--git-common-dir").then((d) => dirname(d.trim()), () => null) : null;
+      if (bg && !(await heldByNewChat(bg))) await run(claudeBin(), ["rm", bg]).catch(() => {});
+      if (top) await leadWorktree(top, basename(cwd)).catch((e) => log("coordinator folder", e.message));
+    }
     if (!cwd || !existsSync(cwd)) return { ok: false, error: `The request's folder ${cwd ?? "(unknown)"} is gone on this Mac` };
     let saved;
     try {
@@ -552,7 +619,7 @@ const HANDLERS = {
     }
     let out;
     try {
-      out = await run(claudeBin(), ["--bg", "--resume", cmd.session_id, ...optionFlags(cmd.options ?? r.options), "--append-system-prompt", cmd.system ?? "", safePrompt(withAttachments(cmd.text, saved))], { cwd });
+      out = await run(claudeBin(), ["--bg", "--resume", cmd.session_id, ...flagsFor(cmd, cmd.options ?? r.options), "--append-system-prompt", cmd.system ?? "", safePrompt(withAttachments(cmd.text, saved))], { cwd });
     } catch (e) {
       return { ok: false, error: explain(e, cwd) };
     }
@@ -585,7 +652,7 @@ const HANDLERS = {
     mkdirSync(box, { recursive: true, mode: 0o700 });
     const file = join(box, `${seq}.json`);
     const tmp = join(INBOX, `${sid}-${seq}.${process.pid}.tmp`);
-    writeFileSync(tmp, JSON.stringify({ event_seq: seq, text: String(cmd.text ?? ""), attachments: saved.map((s) => s.path), ...(cwd ? { cwd } : {}), at: new Date().toISOString() }), { mode: 0o600 });
+    writeFileSync(tmp, JSON.stringify({ event_seq: seq, text: String(cmd.text ?? ""), attachments: saved.map((s) => s.path), ...(cwd ? { cwd } : {}), ...(cmd.from === "lead" ? { from: "lead" } : {}), at: new Date().toISOString() }), { mode: 0o600 });
     renameSync(tmp, file);
     state.injects[`${sid}-${cmd.event_seq}`] = { run_id: cmd.run_id ?? null, cwd, at: Date.now() };
     saveState();
@@ -701,6 +768,31 @@ const HANDLERS = {
     }
     log("yielded", cmd.run_id, cmd.moved_to ?? "");
     return { ok: true };
+  },
+
+  /**
+   * Stop a chat you started at this Mac's terminal. A background session has Claude Code's own `stop`; one in a
+   * terminal window has nothing like it, so its process is asked to quit, as closing the window would. Either way the
+   * conversation is kept. The pid is the one Claude Code lists now for that session, never one from elsewhere.
+   */
+  async end(cfg, cmd) {
+    if (Date.now() - (cmd.asked_at ?? 0) > END_STALE_MS) return { ok: false, error: `${cfg.machine ?? "The Mac"} got this too late, so nothing was stopped` };
+    let list;
+    try {
+      list = JSON.parse(await stdout(claudeBin(), ["agents", "--json", "--all"], { timeout: 20_000 }));
+    } catch (e) {
+      return { ok: false, error: explain(e, "") };
+    }
+    for (const a of list.filter((s) => s.sessionId === cmd.session_id && Number.isInteger(s.pid) && s.pid > 1)) {
+      try {
+        if (a.kind === "background" && a.id) await run(claudeBin(), ["stop", a.id]);
+        else process.kill(a.pid, "SIGTERM");
+      } catch (e) {
+        if (e.code !== "ESRCH" && !/not running|no such|already|not found/i.test(String(e.out ?? e.message))) return { ok: false, error: explain(e, "") };
+      }
+      if (!(await gone(a.pid))) return { ok: false, error: "Claude didn't quit: close it on the Mac" };
+    }
+    return { ok: true, at: Date.now() };
   },
 
   async stop(cfg, cmd) {
@@ -1455,7 +1547,8 @@ const busy = () => handling.size > 0 || livePreviews() > 0 || checkpointing.size
 const needAwake = () => livePreviews() > 0 || Object.values(state.runs).some((r) => r.status === "working");
 
 /** The files launchd's copy is made of. A new Claude Code session refreshes them when the plugin was updated. */
-const COPIED = ["agent.mjs", "legacy-install.mjs", "live.mjs", "sessions.mjs", "team.mjs", "project-icons.mjs"];
+// prtl.mjs and inbox.mjs: the coordinator's session runs Prtl's MCP server from here.
+const COPIED = ["agent.mjs", "prtl.mjs", "inbox.mjs", "legacy-install.mjs", "live.mjs", "sessions.mjs", "team.mjs", "project-icons.mjs"];
 const ownFiles = () => COPIED.map((f) => join(dirname(fileURLToPath(import.meta.url)), f));
 
 async function runAgent() {

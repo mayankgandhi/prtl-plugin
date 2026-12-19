@@ -38,7 +38,7 @@ const MAX_HOOK_WAIT_S = 570; // Elicitation and Prtl requests; Claude Code gives
 const LONG_WAIT_S = 86400 - 60;
 const AT_MAC_IDLE_S = 120; // touched more recently than this: you're at the Mac, so the phone isn't buzzed yet
 // Kept here, not read from plugin.json: the launchd copy of this file runs alone (plugin/test checks they match).
-const PLUGIN_VERSION = "0.3.1";
+const PLUGIN_VERSION = "0.4.0";
 const CONTRACT = 2;
 const CLIENT_HEADER = `plugin/${PLUGIN_VERSION} contract/${CONTRACT}`;
 
@@ -377,6 +377,8 @@ const HOOK_AT = Date.now();
 let RUN = null;
 let RUN_PROJECT = null;
 let RUN_PROJECT_NAME = null;
+/** The session is a project's coordinator (agent.mjs leadFlags): it looks and talks, and changes nothing itself. */
+let LEAD = false;
 
 /**
  * Sets RUN when `cwd` is inside a worktree or folder the Prtl agent made for a request, or when `sessionId` is a session the
@@ -393,6 +395,7 @@ function detectRun(cwd, sessionId) {
   RUN = r.run_id;
   RUN_PROJECT = r.project ?? null;
   RUN_PROJECT_NAME = r.project_name ?? null;
+  LEAD = r.kind === "lead";
 }
 
 /**
@@ -404,6 +407,7 @@ function noteCleared(sessionId) {
   try {
     writeJson(CLEARED, { ...Object.fromEntries(Object.entries(readJson(CLEARED) ?? {}).slice(-99)), [sessionId]: from });
     RUN = RUN_PROJECT = RUN_PROJECT_NAME = null;
+    LEAD = false;
   } catch (e) {
     log("cleared", e.message);
   }
@@ -730,18 +734,19 @@ async function chatEvent(cfg, input, body, timeoutMs = 4000) {
 // ── steer: messages the owner sent from Prtl, waiting in the inbox for the next step or the Stop ──
 
 /**
- * The owner's waiting messages for a session as one text (inbox.mjs's reader: one file per message). Imported lazily:
- * launchd runs a copy of this file from the config folder, where inbox.mjs isn't, and only hooks ever need it.
+ * The waiting messages for a session as one text, and whose they are (inbox.mjs's reader: one file per message).
+ * Imported lazily: only hooks ever need it.
  */
-async function takeInbox(sessionId, cwd) {
+async function takeMessages(sessionId, cwd) {
   try {
     const { takeInbox: take } = await import("./inbox.mjs");
-    return take(sessionId, cwd, CONFIG_DIR)?.text ?? null;
+    return take(sessionId, cwd, CONFIG_DIR);
   } catch (e) {
     log("inbox", e?.message ?? String(e));
     return null;
   }
 }
+const takeInbox = async (sessionId, cwd) => (await takeMessages(sessionId, cwd))?.text ?? null;
 
 // ───────────────────────────── this Mac ─────────────────────────────
 
@@ -965,12 +970,13 @@ function rewake(text) {
 
 async function turnEnded(cfg, input) {
   // The owner's message from Prtl that hasn't reached it yet: it goes on instead of stopping (and there's no result).
-  const queued = await takeInbox(input.session_id, input.cwd);
-  if (queued) {
+  const queued = await takeMessages(input.session_id, input.cwd);
+  if (queued?.text) {
     if (RUN || (await sharing(cfg))) await postMessages(cfg, input);
-    const reason = `The owner sent this from Prtl while you were finishing (their words): ${queued}`;
+    const coordinator = queued.from === "lead";
+    const reason = coordinator ? `This came through Prtl while you were finishing. ${queued.text}` : `The owner sent this from Prtl while you were finishing (their words): ${queued.text}`;
     if (!RUN) return rewake(reason);
-    return out({ decision: "block", reason, systemMessage: "Prtl · Delivered a message from the owner" });
+    return out({ decision: "block", reason, systemMessage: `Prtl · Delivered a message from ${coordinator ? "the project's coordinator" : "the owner"}` });
   }
   const last = String(input.last_assistant_message ?? "").trim();
   if (RUN) {
@@ -1003,6 +1009,9 @@ async function turnEnded(cfg, input) {
 const HOOKS = {
   /** Permission prompts and Claude's own questions: the terminal keeps its prompt, and the first answer wins. */
   async PermissionRequest(cfg, input) {
+    // Reading outside the project, say: nobody needs to be asked, it isn't the coordinator's job.
+    if (LEAD && input.tool_name !== "AskUserQuestion")
+      return out({ hookSpecificOutput: { hookEventName: "PermissionRequest", decision: { behavior: "deny", message: "The coordinator only reads the project's own files and uses Prtl's tools. Give this to a session with start_session." } } });
     const m = await me(cfg);
     if (input.tool_name === "AskUserQuestion") return askQuestions(cfg, input, m);
     if (input.tool_name === "ExitPlanMode") return planFirst(cfg, input, m);
@@ -1094,6 +1103,7 @@ const HOOKS = {
       }
     };
     if (RUN) newMessages(input, { prime: true });
+    if (LEAD) return announce(); // its brief says everything it needs (the server's lead.ts)
     let answers = [];
     const catchup = async () => {
       try {
@@ -2085,6 +2095,8 @@ async function mcpProxy() {
       if (hasId) fail(msg.id, e instanceof FileProblem ? e.message : `Prtl couldn't read a file: ${e.message}`);
       return;
     }
+    // Which tools there are depends on it too: a project's coordinator has its own.
+    if (RUN && msg.method === "tools/list") msg.params = { ...(msg.params ?? {}), _meta: { ...(msg.params?._meta ?? {}), "live.chance.prtl/run": RUN } };
     if (RUN && msg.method === "tools/call" && msg.params) {
       // Tools like share_result need to know which Prtl request this session is.
       msg.params._meta = { ...(msg.params._meta ?? {}), "live.chance.prtl/run": RUN };
