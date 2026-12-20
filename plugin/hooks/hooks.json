@@ -1,5 +1,9 @@
 {
+  "modules": ["./register.mjs"],
   "hooks": {
+    "PreToolUse": [
+      { "matcher": "mcp__.*__(list_sessions|read_session|await_session|start_session|message_session|stop_session|start_options|save_project|set_schedule)", "hooks": [{ "type": "command", "command": "node \"${CLAUDE_PLUGIN_ROOT}/lib/prtl.mjs\" hook PreToolUse", "timeout": 10 }] }
+    ],
     "PermissionRequest": [
       { "hooks": [{ "type": "command", "command": "node \"${CLAUDE_PLUGIN_ROOT}/lib/prtl.mjs\" hook PermissionRequest", "timeout": 86400 }] }
     ],

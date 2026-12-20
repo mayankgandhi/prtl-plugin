@@ -21,7 +21,9 @@ import { homedir, hostname } from "node:os";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
+import { outbox, runChat, sessionChat } from "./outbox.mjs";
 import { repoOf } from "./sessions.mjs";
+import { forgetStatus, noteAsk, noteSession } from "./status.mjs";
 
 const CONFIG_DIR = process.env.PRTL_CONFIG_DIR ?? join(homedir(), ".config", "prtl");
 /**
@@ -38,7 +40,7 @@ const MAX_HOOK_WAIT_S = 570; // Elicitation and Prtl requests; Claude Code gives
 const LONG_WAIT_S = 86400 - 60;
 const AT_MAC_IDLE_S = 120; // touched more recently than this: you're at the Mac, so the phone isn't buzzed yet
 // Kept here, not read from plugin.json: the launchd copy of this file runs alone (plugin/test checks they match).
-const PLUGIN_VERSION = "0.4.0";
+const PLUGIN_VERSION = "0.5.0";
 const CONTRACT = 2;
 const CLIENT_HEADER = `plugin/${PLUGIN_VERSION} contract/${CONTRACT}`;
 
@@ -426,11 +428,35 @@ function claudePid() {
   }
 }
 
+/** The session this process works for (the MCP server: Claude Code starts it and gives no id). */
+function claudeSession() {
+  const pid = claudePid();
+  return pid ? readJson(join(process.env.CLAUDE_CONFIG_DIR ?? join(homedir(), ".claude"), "sessions", `${pid}.json`))?.sessionId : null;
+}
+
 const NO_ANSWER = "No answer in Prtl in time. Make the most reasonable choice yourself and say which in your final summary.";
 
-function runEvent(cfg, body, timeoutMs = 4000) {
-  if (!RUN) return Promise.resolve();
-  return http(cfg, "POST", `/v1/runs/${RUN}/events`, body, { timeoutMs }).catch((e) => log("run event error", body.kind, e.message));
+/** What this session says to Prtl, saved here until Prtl has it. What a hook has no time to send, the agent does. */
+const BOX = outbox(CONFIG_DIR, { log, headers: { "x-prtl-client": CLIENT_HEADER } });
+/**
+ * How long this hook may spend sending, from its start: well inside its timeout, and short where Claude waits for it.
+ * The hooks that wait for you all day have no such end: 8 s each time.
+ */
+const SEND_MS = { SessionStart: 5000, SessionEnd: 3000, Stop: 6000, UserPromptSubmit: 8000, PostToolUse: 8000, Notification: 8000 };
+let SEND_BY = Infinity;
+const deliver = (cfg, chat) => BOX.deliver(chat, cfg, { budgetMs: Math.min(8000, Math.max(0, SEND_BY - Date.now())), shared: () => shares(cfg) }).catch((e) => log("outbox", e.message));
+
+function saveRunEvent(cfg, body) {
+  if (RUN) BOX.save(runChat(RUN), cfg, `/v1/runs/${RUN}/events`, body, { at: HOOK_AT });
+}
+async function runEvent(cfg, body) {
+  if (!RUN) return;
+  try {
+    saveRunEvent(cfg, body);
+    await deliver(cfg, runChat(RUN));
+  } catch (e) {
+    log("run event error", body.kind, e.message);
+  }
 }
 
 /** One line for the request's page: what a tool call did, in plain words. */
@@ -584,8 +610,8 @@ function patchTable(path, sessionId, update) {
 
 /**
  * Claude's new words in the transcript since the last look: [{uuid: "<entry uuid>:<block index>", text}].
- * The offset per session lives in transcripts.json and moves before anything is sent (a failed post loses a message,
- * never repeats one); it restarts at 0 when the file shrank. `skip` is the text of the block that is the result.
+ * The offset per session lives in transcripts.json and moves before they're saved to go out (outbox.mjs keeps them until
+ * Prtl has them); it restarts at 0 when the file shrank. `skip` is the text of the block that is the result.
  */
 function newMessages(input, { skip = null, prime = false } = {}) {
   const sid = safeId(input.session_id);
@@ -656,7 +682,9 @@ function newMessages(input, { skip = null, prime = false } = {}) {
 /** Posts Claude's new words as `message` events, oldest first. */
 async function postMessages(cfg, input, opts) {
   const list = newMessages(input, opts).slice(-MAX_MESSAGES_PER_HOOK);
-  for (const m of list) await chatEvent(cfg, input, { kind: "message", text: m.text, data: { uuid: m.uuid } });
+  for (const m of list) saveChatEvent(cfg, input, { kind: "message", text: m.text, data: { uuid: m.uuid } });
+  const chat = chatOf(input);
+  if (list.length && chat) await deliver(cfg, chat);
 }
 
 const TODO_STATES = new Set(["pending", "in_progress", "completed"]);
@@ -708,27 +736,47 @@ function todosFor(input) {
  */
 async function sharing(cfg) {
   if (/^sdk\b/.test(process.env.CLAUDE_CODE_ENTRYPOINT ?? "")) return false;
+  // Prtl can't say now: what happens meanwhile is saved, and sent or dropped once it can (shares).
+  return (await shares(cfg)) !== false;
+}
+/** Is sharing on for this Mac? null when Prtl can't be asked. */
+let askSharesAfter = 0;
+async function shares(cfg) {
+  let on = null;
+  if (Date.now() < askSharesAfter) return null; // it just didn't answer: no second wait in the same hook
   try {
-    return (await me(cfg)).share_sessions !== false;
-  } catch {
-    return false;
+    on = (await me(cfg)).share_sessions !== false;
+  } catch (e) {
+    log("sharing unknown", e.message);
+    askSharesAfter = Date.now() + 10_000;
+  }
+  noteShared(on);
+  return on;
+}
+/** For the line under the prompt: which chat this session is, and whether it's shared. */
+let SESSION = null;
+const noteShared = (shared) => SESSION && noteSession(CONFIG_DIR, SESSION, { chat: RUN ? runChat(RUN) : sessionChat(SESSION), shared });
+
+/** The chat this session is on Prtl: a request's, or (for any other session) its own. */
+const chatOf = (input) => (RUN ? runChat(RUN) : safeId(input.session_id) ? sessionChat(input.session_id) : null);
+
+function saveChatEvent(cfg, input, body) {
+  try {
+    if (RUN) return saveRunEvent(cfg, body);
+    const sid = safeId(input.session_id);
+    if (!sid) return;
+    // `at` (HOOK_AT): when it happened here. Hooks run side by side, and some updates go out later.
+    BOX.save(sessionChat(sid), cfg, `/v1/macs/sessions/${sid}/events`, { ...body, cwd: input.cwd ?? "", ...repoOf(input.cwd), ...(input.branch ? { branch: input.branch } : {}) }, { at: HOOK_AT, askSharing: true });
+  } catch (e) {
+    log("session event error", body?.kind, e?.message ?? String(e));
   }
 }
 
-/**
- * One event for the chat this session is: a Prtl request's run, or (for any other session) a terminal session chat.
- * Never throws; resolves after the post.
- */
-async function chatEvent(cfg, input, body, timeoutMs = 4000) {
-  try {
-    if (RUN) return await runEvent(cfg, body, timeoutMs);
-    const sid = safeId(input.session_id);
-    if (!sid) return;
-    // `at`: when it happened here. Hooks run side by side, so events can reach Prtl out of order.
-    await http(cfg, "POST", `/v1/macs/sessions/${sid}/events`, { ...body, at: HOOK_AT, cwd: input.cwd ?? "", ...repoOf(input.cwd), ...(input.branch ? { branch: input.branch } : {}) }, { timeoutMs }).catch((e) => log("session event error", body.kind, e.message));
-  } catch (e) {
-    log("chat event error", body?.kind, e?.message ?? String(e));
-  }
+/** One event for that chat: saved, then sent if there's time. Never throws. */
+async function chatEvent(cfg, input, body) {
+  saveChatEvent(cfg, input, body);
+  const chat = chatOf(input);
+  if (chat) await deliver(cfg, chat);
 }
 
 // ── steer: messages the owner sent from Prtl, waiting in the inbox for the next step or the Stop ──
@@ -784,7 +832,10 @@ async function askAndWait(cfg, original, waitS, meta = LEGACY_META, { onCreated 
   // sent, so a stop that lands while it's being created still takes it back.
   let created = null;
   let stopped = false;
+  // "Keep going?" after every turn isn't a question Claude waits on.
+  const asking = original.context?.source === "Stop" ? () => {} : (open) => noteAsk(CONFIG_DIR, original.context?.session_id, open);
   const takeBack = () => {
+    asking(false);
     const reason = (meta?.contract ?? 1) >= 2 ? "settled" : "terminal";
     http(cfg, "DELETE", `/v1/asks/${created.ask_id}?reason=${reason}`, undefined, { timeoutMs: 2000 })
       .catch(() => {})
@@ -805,6 +856,7 @@ async function askAndWait(cfg, original, waitS, meta = LEGACY_META, { onCreated 
     throw e;
   }
   log("asked", created.ask_id, ask.title);
+  asking(true);
   try {
     await onCreated?.(created);
   } catch (e) {
@@ -832,8 +884,10 @@ async function askAndWait(cfg, original, waitS, meta = LEGACY_META, { onCreated 
         continue;
       }
       if (env.status !== "open") return restoreAnswer(original, env, down.notes);
+      asking(true); // Prtl just said so
     }
   } finally {
+    asking(false);
     process.off("SIGTERM", onSignal);
     process.off("SIGINT", onSignal);
     process.off("SIGHUP", onSignal);
@@ -985,7 +1039,7 @@ async function turnEnded(cfg, input) {
       status(cfg, input, "Stop"),
       (async () => {
         await postMessages(cfg, input, { skip: last });
-        await runEvent(cfg, { kind: "result", text: last }, 8000);
+        await runEvent(cfg, { kind: "result", text: last });
       })(),
     ]);
     return;
@@ -994,19 +1048,31 @@ async function turnEnded(cfg, input) {
   const posting = (async () => {
     if (!(await sharing(cfg))) return;
     await postMessages(cfg, input, { skip: last });
-    if (last) await chatEvent(cfg, input, { kind: "result", text: last.slice(0, 60_000) }, 6000);
+    if (last) await chatEvent(cfg, input, { kind: "result", text: last.slice(0, 60_000) });
   })();
+  // This hook waits for a reply anyway, so a final answer that couldn't go out goes from here, agent or no agent.
+  const again = setInterval(() => chatOf(input) && deliver(cfg, chatOf(input)), 20_000);
   try {
     const [, m] = await Promise.all([status(cfg, input, "Stop"), me(cfg)]);
     const env = await askAndWait(cfg, stopAsk(input, m), LONG_WAIT_S, await serverMeta(cfg));
     const reply = stopReply(env);
     if (reply) rewake(reply.reason);
   } finally {
+    clearInterval(again);
     await posting;
   }
 }
 
 const HOOKS = {
+  /**
+   * A Prtl request or coordinator never acts for the owner. Its own Prtl tools are refused by the server (./act.ts
+   * there), but a connector the owner allowed to work for them (in the Claude app, say) is loaded in a request too.
+   */
+  async PreToolUse(_cfg, input) {
+    const server = /^mcp__(.+)__[a-z_]+$/.exec(String(input.tool_name ?? ""))?.[1];
+    if (!RUN || !server || server === "plugin_prtl_prtl" || (LEAD && server === "prtl")) return;
+    out({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: "A session Prtl started can't start, read or steer other sessions. Do the work here, and say what's left in your final message." } });
+  },
   /** Permission prompts and Claude's own questions: the terminal keeps its prompt, and the first answer wins. */
   async PermissionRequest(cfg, input) {
     // Reading outside the project, say: nobody needs to be asked, it isn't the coordinator's job.
@@ -1085,7 +1151,7 @@ const HOOKS = {
   },
   async SessionEnd(cfg, input) {
     const ended = { kind: "ended", data: { reason: input.reason ?? null } };
-    await Promise.all([status(cfg, input, "SessionEnd"), RUN ? runEvent(cfg, ended, 3000) : (await sharing(cfg)) ? chatEvent(cfg, input, { ...ended, data: { ...ended.data, pid: claudePid() } }, 3000) : undefined]);
+    await Promise.all([status(cfg, input, "SessionEnd"), RUN ? runEvent(cfg, ended) : (await sharing(cfg)) ? chatEvent(cfg, input, { ...ended, data: { ...ended.data, pid: claudePid() } }) : undefined]);
   },
 
   /** Catch-up: tell a new session about answers that arrived after the last one ended. */
@@ -2115,8 +2181,10 @@ async function mcpProxy() {
     }
     if (msg.method === "initialize") protocolVersion = msg.params?.protocolVersion;
     let res;
+    const waits = call === "await_answer";
     try {
       try {
+        if (waits) noteAsk(CONFIG_DIR, claudeSession(), true);
         res = await forward(msg);
       } catch (e) {
         if (!(idem && (call === "ask" || call === "notify"))) throw e;
@@ -2124,9 +2192,11 @@ async function mcpProxy() {
         res = await forward(msg);
       }
     } catch (e) {
+      if (waits) noteAsk(CONFIG_DIR, claudeSession(), false);
       if (hasId) write({ jsonrpc: "2.0", id: msg.id, error: { code: -32603, message: `Can't reach your Prtl server at ${hostOf(cfg.url)}. Check the address, then try again. (${e.message})` } });
       return;
     }
+    if (waits) noteAsk(CONFIG_DIR, claudeSession(), res.json?.result?.structuredContent?.status === "open");
     if (res.status === 202 || !hasId) return;
     const reply = res.json;
     if (!reply || typeof reply !== "object") return write({ jsonrpc: "2.0", id: msg.id, error: { code: -32603, message: `Prtl server replied ${res.status}` } });
@@ -2591,6 +2661,9 @@ async function prtlAsk(cfg, args) {
     return new Promise(() => {}); // exits once the page is taken back
   }
   const giveUpAt = (Date.parse(created.expires_at ?? "") || Date.now() + 7 * 86_400_000) + 120_000;
+  const asking = (open) => noteAsk(CONFIG_DIR, process.env.CLAUDE_CODE_SESSION_ID, open);
+  asking(true);
+  process.on("exit", () => asking(false));
   for (;;) {
     let env;
     try {
@@ -2606,6 +2679,7 @@ async function prtlAsk(cfg, args) {
       console.log(JSON.stringify(restored, null, 2));
       return;
     }
+    asking(true);
   }
 }
 
@@ -2845,6 +2919,9 @@ async function main(argv) {
     } catch {}
     if (!cfg || !HOOKS[event]) return; // not paired: stay out of the way
     detectRun(input.cwd, input.session_id);
+    if (SEND_MS[event]) SEND_BY = HOOK_AT + SEND_MS[event];
+    SESSION = safeId(input.session_id);
+    if (RUN) noteShared(true);
     if (event === "SessionStart") {
       removeAutoAway();
       if (OWNS_LAUNCHD) await import("./agent.mjs").then((a) => a.updateCopy()).catch((e) => log("agent copy", e.message));
@@ -2896,6 +2973,8 @@ async function unpair(cfg) {
   if (OWNS_LAUNCHD && agentRunning()) await (await import("./agent.mjs")).cli("agent", ["off"]).catch(() => {});
   rmSync(CONFIG, { force: true });
   rmSync(STATE, { force: true });
+  BOX.clear(); // what hadn't gone out yet
+  forgetStatus(CONFIG_DIR);
   const host = cfg?.url ? hostOf(cfg.url) : "Prtl";
   say("prtl", removed ? `This Mac is no longer paired with ${host}.` : `Forgot this Mac's Prtl token, but couldn't reach ${host}: remove the Mac in Prtl too.`);
 }

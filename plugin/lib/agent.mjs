@@ -13,7 +13,8 @@
 //   inject   queue a message in inbox/<session>/<seq>.json: the session's hook hands it over at its next step
 //   inspect  the worktree's diff against its base and its pull request;  merge  gh pr merge;  remove_rule
 //   stop     claude stop <id>
-//   cleanup  claude rm <id>   (removes the worktree; the branch and the conversation stay. A chat with no project keeps
+//   cleanup, shelve  remove the worktree only when nothing in it would be lost (copies.mjs; cleanup with `force`
+//            regardless); the branch and the conversation stay. A chat with no project keeps
 //            its folder unless it's empty: there's no branch holding what it made)
 //   adopt    carry on a chat from another Mac's checkpoint (team.mjs);  yield  let go of one that moved away
 //
@@ -36,8 +37,12 @@ import { homedir, tmpdir } from "node:os";
 import { basename, join, resolve, dirname } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { looseRoot } from "./legacy-install.mjs";
+import { OURS, removeCopy, restoreCopy, unsaved } from "./copies.mjs";
 import { copyDriver, dropOffer, endPreviews, livePreviews, openPreview, reapPreviews } from "./live.mjs";
+import { keepLink } from "./link.mjs";
+import { outbox, runChat } from "./outbox.mjs";
 import { liveSessions, repoOf, watchSessions } from "./sessions.mjs";
+import { noteLink } from "./status.mjs";
 import { adoptCheckpoint, awakeKeeper, checkpointSaved, fingerprint, macFacts, makeCheckpoint, wakeMac, watchSleep } from "./team.mjs";
 
 const CONFIG_DIR = process.env.PRTL_CONFIG_DIR ?? join(homedir(), ".config", "prtl");
@@ -52,7 +57,7 @@ const LABEL = "live.chance.prtl.agent";
 const PLIST = join(homedir(), "Library", "LaunchAgents", `${LABEL}.plist`);
 const COPY = join(CONFIG_DIR, "agent.mjs");
 /** 3: runs chats with no project (cmd.loose), which the server asks for before it sends one. 4: live previews, moving chats. 5: the full list of sessions. */
-const VERSION = "6";
+const VERSION = "7";
 /**
  * Where chats with no project get their folders: ~/Prtl/prtl-<id>. Outside the folders macOS guards, and one folder
  * for all of them, because Claude Code works only in folders you trusted: trusting this one once covers those inside it.
@@ -560,6 +565,15 @@ const HANDLERS = {
       return { ok: true, bg_id: bg, worktree: folder, branch: await currentBranch(folder), session_id: resume };
     }
 
+    // A coordinator starting over: the session it had here must not go on beside the new one, and it leaves Claude
+    // Code's list so old ones don't pile up (the conversation stays on disk). Before the folder is made: rm takes it.
+    const old = lead ? state.runs[cmd.run_id] : null;
+    if (old?.bg_id && !(await heldByNewChat(old.bg_id))) {
+      old.status = "starting"; // so the watcher doesn't report it gone
+      await run(claudeBin(), ["stop", old.bg_id]).catch(() => {});
+      await run(claudeBin(), ["rm", old.bg_id]).catch(() => {});
+    }
+
     // Every request gets its own worktree, even a page change: it's how the session's hooks know it's a request.
     let made;
     try {
@@ -574,8 +588,6 @@ const HANDLERS = {
       await dropWorktree(top, made, wt);
       return { ok: false, error: e.message };
     }
-    // A coordinator starting over: the session it had here must not go on beside the new one.
-    if (lead && state.runs[cmd.run_id]?.bg_id) await run(claudeBin(), ["stop", state.runs[cmd.run_id].bg_id]).catch(() => {});
     mapRun(wt, owner);
     let out;
     try {
@@ -609,6 +621,15 @@ const HANDLERS = {
       const top = cwd && existsSync(cwd) ? await git(cwd, "rev-parse", "--path-format=absolute", "--git-common-dir").then((d) => dirname(d.trim()), () => null) : null;
       if (bg && !(await heldByNewChat(bg))) await run(claudeBin(), ["rm", bg]).catch(() => {});
       if (top) await leadWorktree(top, basename(cwd)).catch((e) => log("coordinator folder", e.message));
+    }
+    // Archived, and its worktree removed since: put back from the branch first.
+    if (cmd.restore && cwd && !existsSync(cwd)) {
+      try {
+        await restoreCopy(cwd, cmd.restore.branch);
+        mapRun(basename(cwd), { run_id: cmd.run_id, project: cmd.restore.project ?? null, project_name: cmd.restore.project_name ?? null, at: new Date().toISOString() });
+      } catch (e) {
+        return { ok: false, error: `Couldn't bring back its copy of the code: ${e.message}` };
+      }
     }
     if (!cwd || !existsSync(cwd)) return { ok: false, error: `The request's folder ${cwd ?? "(unknown)"} is gone on this Mac` };
     let saved;
@@ -806,14 +827,45 @@ const HANDLERS = {
     return { ok: true };
   },
 
+  /** The request was archived: its worktree goes, if nothing in it would be lost. */
+  async shelve(cfg, cmd) {
+    const r = state.runs[cmd.run_id] ?? {};
+    const path = cmd.worktree ?? r.cwd ?? null;
+    if (!path || !OURS.test(path)) return { ok: true, removed: false };
+    if (!existsSync(path)) return { ok: true, removed: true };
+    const ids = [...new Set([...(r.bg_ids ?? []), r.bg_id, cmd.bg_id].filter(Boolean))];
+    // A reply started a session here that the server didn't know of when it asked.
+    if (r.bg_id && cmd.bg_id && r.bg_id !== cmd.bg_id) return { ok: true, removed: false, reason: "it's working again" };
+    for (const id of ids) if (await heldByNewChat(id)) return { ok: true, removed: false, reason: "a new chat is working in it" };
+    for (const id of ids) await run(claudeBin(), ["stop", id]).catch(() => {});
+    const reason = await unsaved(path, await currentBranch(path));
+    if (reason) return { ok: true, removed: false, reason };
+    try {
+      await removeCopy(path);
+    } catch (e) {
+      return { ok: true, removed: false, reason: e.message.slice(0, 200) };
+    }
+    for (const id of ids) await run(claudeBin(), ["rm", id]).catch(() => {});
+    mapRun(basename(path), null);
+    dropOffer(cmd.run_id);
+    delete state.runs[cmd.run_id];
+    saveState();
+    return { ok: true, removed: true };
+  },
+
   async cleanup(cfg, cmd) {
     const r = state.runs[cmd.run_id] ?? {};
     const wtPath = cmd.worktree ?? r.cwd ?? null;
     // A reply resumes the conversation as a new background session, so a request can have several.
     const ids = [...new Set([...(r.bg_ids ?? []), r.bg_id, cmd.bg_id].filter(Boolean))];
     // Only a worktree Prtl made is removed: a request resumed in a terminal session's own folder keeps it.
-    const ours = !!wtPath && /\/\.claude\/worktrees\/prtl-[a-z0-9]+$/.test(wtPath);
+    const ours = !!wtPath && OURS.test(wtPath);
     for (const id of ids) if (await heldByNewChat(id)) return { ok: false, error: `You cleared this chat on ${cfg.machine ?? "the Mac"} and a new one is working in its folder: end that one first` };
+    // Work that isn't saved is never thrown away unasked: `force` is your yes, after being told what's in it.
+    if (ours && !cmd.force && existsSync(wtPath)) {
+      const reason = await unsaved(wtPath, await currentBranch(wtPath));
+      if (reason) return { ok: false, unsaved: reason, error: `${reason}, so its copy was kept` };
+    }
     for (const id of ids) {
       await run(claudeBin(), ["stop", id]).catch(() => {});
       await run(claudeBin(), ["rm", id]).catch(() => {}); // refuses while the worktree has unpushed commits
@@ -1040,6 +1092,40 @@ function watchDelivered(cfg) {
   }
 }
 
+// ───────────────────────────── what hasn't reached Prtl yet (outbox.mjs) ─────────────────────────────
+
+const BOX = outbox(CONFIG_DIR, { log });
+let sendingLater = null;
+let sendAgainAt = 0;
+let sendWait = 2000;
+/** Sends what the hooks couldn't, oldest first in each chat. `now`: Prtl just answered, so don't wait any longer. */
+function sendWaiting(cfg, { now = false } = {}) {
+  if (now) [sendAgainAt, sendWait] = [0, 2000];
+  if (sendingLater || Date.now() < sendAgainAt) return sendingLater ?? Promise.resolve();
+  const chats = BOX.chats();
+  if (!chats.length) return Promise.resolve();
+  sendingLater = (async () => {
+    let asked;
+    const shared = () => (asked ??= http(cfg, "GET", "/v1/me", undefined, { timeoutMs: 5000 }).then((m) => m.share_sessions !== false, (e) => (log("sharing unknown", e.message), null)));
+    let failed = false;
+    for (const chat of chats) if ((await BOX.deliver(chat, cfg, { budgetMs: 20_000, sendMs: 10_000, shared })) === "later") failed = true;
+    if (failed) [sendAgainAt, sendWait] = [Date.now() + sendWait, Math.min(sendWait * 2, 60_000)];
+    else sendWait = 2000;
+  })()
+    .catch((e) => log("outbox", e.message))
+    .finally(() => (sendingLater = null));
+  return sendingLater;
+}
+/** Something the agent saw happen to a request. */
+function tellRun(cfg, runId, body) {
+  try {
+    BOX.save(runChat(runId), cfg, `/v1/runs/${runId}/events`, body);
+  } catch (e) {
+    log("run event error", body.kind, e.message);
+  }
+  return sendWaiting(cfg);
+}
+
 const handling = new Set();
 async function handle(cfg, cmd) {
   if (!cmd?.id || handling.has(cmd.id)) return;
@@ -1086,6 +1172,8 @@ async function watch(cfg) {
     return log("watch error", e.message);
   }
   for (const [runId, r] of mine) {
+    // While Claude Code was listing, a command may have replaced this session (a coordinator starting over).
+    if (state.runs[runId] !== r || r.status !== "working") continue;
     const s = list.find((a) => a.id === r.bg_id || a.sessionId === r.session_id || (r.bg_id && a.sessionId?.startsWith(r.bg_id)));
     if (s?.sessionId && !r.session_id) {
       r.session_id = s.sessionId;
@@ -1097,11 +1185,11 @@ async function watch(cfg) {
     if (!s && Date.now() - (r.started_at ?? 0) > 60_000) {
       r.status = "gone";
       saveState();
-      await http(cfg, "POST", `/v1/runs/${runId}/events`, { kind: "gone", text: "The Claude Code session isn't running on the Mac any more" }).catch((e) => log("gone report failed", e.message));
+      tellRun(cfg, runId, { kind: "gone", text: "The Claude Code session isn't running on the Mac any more" });
     } else if (s && /^(exited|failed|error|killed|crashed)$/i.test(String(s.state ?? ""))) {
       r.status = "gone";
       saveState();
-      await http(cfg, "POST", `/v1/runs/${runId}/events`, { kind: "gone", text: `The Claude Code session ${s.state}` }).catch((e) => log("gone report failed", e.message));
+      tellRun(cfg, runId, { kind: "gone", text: `The Claude Code session ${s.state}` });
     }
   }
 }
@@ -1548,7 +1636,8 @@ const needAwake = () => livePreviews() > 0 || Object.values(state.runs).some((r)
 
 /** The files launchd's copy is made of. A new Claude Code session refreshes them when the plugin was updated. */
 // prtl.mjs and inbox.mjs: the coordinator's session runs Prtl's MCP server from here.
-const COPIED = ["agent.mjs", "prtl.mjs", "inbox.mjs", "legacy-install.mjs", "live.mjs", "sessions.mjs", "team.mjs", "project-icons.mjs"];
+// Copied in this order: what older copies don't have comes before the files that need it.
+const COPIED = ["outbox.mjs", "link.mjs", "status.mjs", "copies.mjs", "agent.mjs", "prtl.mjs", "inbox.mjs", "legacy-install.mjs", "live.mjs", "sessions.mjs", "team.mjs", "project-icons.mjs"];
 const ownFiles = () => COPIED.map((f) => join(dirname(fileURLToPath(import.meta.url)), f));
 
 async function runAgent() {
@@ -1556,8 +1645,6 @@ async function runAgent() {
   if (!cfg) throw new Error("This Mac isn't paired with Prtl. Run: prtl pair");
   log(`agent starting · ${cfg.machine} · ${cfg.url}`);
   reapPreviews().then((n) => n && log(`ended ${n} left over from a preview`), () => {});
-  let backoff = 1000;
-  let current = null;
   const started = fingerprint(ownFiles());
   // launchd starts it again at once, with the new files.
   setInterval(() => {
@@ -1578,10 +1665,7 @@ async function runAgent() {
       log("awake");
       notAsleep();
       // The old socket died in its sleep, whatever it says: start a new one now rather than when a ping goes missing.
-      backoff = 1000;
-      try {
-        current?.close();
-      } catch {}
+      link.renew();
       setTimeout(() => tellState(cfg, "awake"), 2000);
     },
   });
@@ -1609,75 +1693,74 @@ async function runAgent() {
   setInterval(() => look(), SESSIONS_LOOK_MS);
   setInterval(() => hello(cfg).catch((e) => log("hello", e.message)), 10 * 60_000);
   setInterval(() => reportRepos(cfg), 15 * 60_000);
-  for (;;) {
+  // The mark the line under the prompt goes by (status.mjs): old within half a minute, so it's never taken for granted.
+  let since = Date.now();
+  const mark = (extra) => noteLink(CONFIG_DIR, { pid: process.pid, connected, since, ...extra });
+  setInterval(() => mark(), LINK_MARK_MS);
+  setInterval(() => !sleeping && sendWaiting(cfg), 2000);
+  setInterval(() => BOX.tidy(), 10 * 60_000);
+  BOX.tidy();
+  mark();
+  const link = keepLink({
+    log,
     // Connecting says "awake": not during a brief wake-up in the middle of sleep.
-    while (sleeping) await sleep(1000);
-    try {
+    asleep: () => !!sleeping,
+    ready: async () => {
+      // First what happened here while Prtl couldn't be reached: a finished chat is finished before its next message comes.
+      await Promise.race([sendWaiting(cfg, { now: true }), sleep(5000)]);
       const res = await hello(cfg);
       log(`hello · ${res.projects?.length ?? 0} projects on this Mac`);
-      await new Promise((resolveConn, rejectConn) => {
-        const ws = new WebSocket(`${cfg.url.replace(/^http/, "ws")}/v1/agent/live`, { headers: { authorization: `Bearer ${cfg.token}` } });
-        current = ws;
-        let lastPong = Date.now();
-        const ping = setInterval(() => {
-          if (Date.now() - lastPong > 75_000) {
-            log("socket quiet for 75 s: reconnecting");
-            try {
-              ws.close();
-            } catch {}
-            return;
-          }
-          try {
-            ws.send("ping");
-          } catch {}
-        }, 30_000);
-        ws.onopen = () => {
-          backoff = 1000;
-          log("socket open");
-          connected = true;
-          resync = true;
-          look({ force: true });
-          tellState(cfg, "awake");
-          reportRepos(cfg);
-        };
-        ws.onmessage = (ev) => {
-          lastPong = Date.now();
-          if (ev.data === "pong") return;
-          let m;
-          try {
-            m = JSON.parse(String(ev.data));
-          } catch {
-            return;
-          }
-          if (m.type === "cmd") handle(cfg, m.cmd);
-          else if (m.type === "live" && m.run_id && m.url) {
-            openPreview(m, { log, project: state.runs[m.run_id]?.project?.slug ?? "" }).catch((e) => log("live", e.message));
-            keepAwake(true);
-          } else if (m.type === "wake" && m.mac) wakeMac(m).then((n) => log("wake sent", m.mac, n), (e) => log("wake", e.message));
-          else if (m.type === "repo" && m.project) {
-            knownProjects = [...knownProjects.filter((p) => p.slug !== m.project.slug), m.project]; // new here, or its folder changed
-            reportRepo(cfg, m.project);
-          }
-        };
-        ws.onerror = (e) => log("socket error", e.message ?? "");
-        ws.onclose = (e) => {
-          clearInterval(ping);
-          connected = false;
-          log("socket closed", e.code ?? "");
-          resolveConn();
-        };
-      });
-    } catch (e) {
-      log("connect failed", e.message);
-      if (e.status === 401) {
-        log(e.code === "token_expired" ? "This Mac's sign-in ended after 90 days unused. Run prtl pair. Stopping." : "Prtl refused this Mac's token: pair it again. Stopping.");
-        process.exit(1);
+    },
+    open: () => new WebSocket(`${cfg.url.replace(/^http/, "ws")}/v1/agent/live`, { headers: { authorization: `Bearer ${cfg.token}` } }),
+    onUp: () => {
+      log("socket open");
+      connected = true;
+      since = Date.now();
+      mark();
+      resync = true;
+      look({ force: true });
+      tellState(cfg, "awake");
+      reportRepos(cfg);
+      sendWaiting(cfg, { now: true });
+    },
+    onDown: (why) => {
+      log("socket gone", why);
+      connected = false;
+      since = Date.now();
+      mark();
+    },
+    onMessage: (data) => {
+      let m;
+      try {
+        m = JSON.parse(String(data));
+      } catch {
+        return;
       }
-    }
-    await sleep(backoff);
-    backoff = Math.min(backoff * 2, 30_000);
-  }
+      if (m.type === "cmd") handle(cfg, m.cmd);
+      else if (m.type === "live" && m.run_id && m.url) {
+        openPreview(m, { log, project: state.runs[m.run_id]?.project?.slug ?? "" }).catch((e) => log("live", e.message));
+        keepAwake(true);
+      } else if (m.type === "wake" && m.mac) wakeMac(m).then((n) => log("wake sent", m.mac, n), (e) => log("wake", e.message));
+      else if (m.type === "repo" && m.project) {
+        knownProjects = [...knownProjects.filter((p) => p.slug !== m.project.slug), m.project]; // new here, or its folder changed
+        reportRepo(cfg, m.project);
+      }
+    },
+    refused: (e) => {
+      if (e.status !== 401) return false;
+      log(e.code === "token_expired" ? "This Mac's sign-in ended after 90 days unused. Run prtl pair. Stopping." : "Prtl refused this Mac's token: pair it again. Stopping.");
+      BOX.clear();
+      mark({ refused: true });
+      process.exit(1);
+    },
+    ...LINK_TIMES,
+  });
+  await link.run();
 }
+
+const LINK_MARK_MS = Number(process.env.PRTL_LINK_MARK_MS) || 10_000;
+/** Tests only: the connection's times (link.mjs), as JSON. */
+const LINK_TIMES = process.env.PRTL_LINK_TIMES ? JSON.parse(process.env.PRTL_LINK_TIMES) : {};
 
 // ───────────────────────────── launchd ─────────────────────────────
 
@@ -1831,4 +1914,4 @@ if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.m
 }
 
 // For plugin/test: the command handlers and what they share. Importing this file runs nothing.
-export { HANDLERS, saveCheckpoints, state as agentState, reportDelivered, reportSessions, watchFolders, hello, optionFlags, parseNumstatZ, parseNameStatusZ, diffAgainstBase, looseChats, LOOSE_ROOT, remoteOf };
+export { COPIED, HANDLERS, saveCheckpoints, state as agentState, reportDelivered, reportSessions, watch, watchFolders, hello, optionFlags, parseNumstatZ, parseNameStatusZ, diffAgainstBase, looseChats, LOOSE_ROOT, remoteOf };
