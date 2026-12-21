@@ -9,7 +9,7 @@ Prtl puts a page on the person's phone (and any signed-in browser): your work, d
 exact answer you need. They answer in a tap or two; you get typed, checked JSON back. The words below are Prtl's:
 an **ask** is one page you send, a **block** is one piece of your work on it (the field is `artifacts`), a **preset**
 is the kind of answer, an **option card** is one choice with its picture, the **default** is what happens if nobody
-answers by the **deadline**, and a **receipt** says what happened. Unanswered pages wait in **Needs you**; the person
+answers by the **deadline**, and a **receipt** says what happened. Unanswered pages wait at the top of **Chats**; the person
 can put one off with **Later**.
 
 ## When to send a page, and when not
@@ -91,7 +91,7 @@ prtl ask ask.json --race       # also open as a local decide page on this Mac: t
 prtl upload shot.png --json    # upload files, print their refs
 prtl look --css                # the project's Look as CSS, exactly what pages get
 prtl save spec.html            # keep a file as an artifact (--project, --title, --update <artifact>)
-prtl status                    # this Mac and its server (exits 1 when unpaired or unreachable)
+prtl status                    # what waits on them, this Mac and its server (exits 1 when unpaired or unreachable)
 ```
 
 `prtl ask` prints the answer envelope on stdout and Prtl's lines on stderr. It exits 0 for any closed status, 130

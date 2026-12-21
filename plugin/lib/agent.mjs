@@ -11,6 +11,7 @@
 //   end      a terminal session: claude stop <id> in the background, else SIGTERM to its process (conversation kept)
 //   reply    claude stop <id>, then claude --bg --resume <session> <your reply>
 //   inject   queue a message in inbox/<session>/<seq>.json: the session's hook hands it over at its next step
+//   pr       the pull request as GitHub has it now (pull-request.mjs)
 //   inspect  the worktree's diff against its base and its pull request;  merge  gh pr merge;  remove_rule
 //   stop     claude stop <id>
 //   cleanup, shelve  remove the worktree only when nothing in it would be lost (copies.mjs; cleanup with `force`
@@ -41,6 +42,7 @@ import { OURS, removeCopy, restoreCopy, unsaved } from "./copies.mjs";
 import { copyDriver, dropOffer, endPreviews, livePreviews, openPreview, reapPreviews } from "./live.mjs";
 import { keepLink } from "./link.mjs";
 import { outbox, runChat } from "./outbox.mjs";
+import { PR_FIELDS, firstFolder, lookAtPullRequest } from "./pull-request.mjs";
 import { liveSessions, repoOf, watchSessions } from "./sessions.mjs";
 import { noteLink } from "./status.mjs";
 import { adoptCheckpoint, awakeKeeper, checkpointSaved, fingerprint, macFacts, makeCheckpoint, wakeMac, watchSleep } from "./team.mjs";
@@ -694,8 +696,11 @@ const HANDLERS = {
     return { ok: true, pr, diffstat: result.diffstat, patch: result.patch, truncated: result.truncated };
   },
 
+  /** The pull request as GitHub has it now, whether or not the request's worktree is still here. */
+  pr: (cfg, cmd) => lookAtPullRequest(cmd, { stdout, map: toPullRequest }),
+
   async merge(cfg, cmd) {
-    const cwd = cmd.cwd ?? state.runs[cmd.run_id]?.cwd;
+    const cwd = firstFolder([cmd.cwd, state.runs[cmd.run_id]?.cwd, cmd.path]) ?? cmd.cwd;
     if (!cwd || !existsSync(cwd)) return { ok: false, error: `The request's folder ${cwd ?? "(unknown)"} is gone on this Mac` };
     if (!cmd.number) return { ok: false, error: "There's no pull request to merge" };
     let method = ["merge", "squash", "rebase"].includes(cmd.method) ? cmd.method : null;
@@ -1029,7 +1034,7 @@ export function toPullRequest(v) {
 /** The pull request for a branch (or PR number) in this folder; null with no gh, no PR or no network. */
 async function pullRequestOf(cwd, branchOrNumber) {
   try {
-    const args = ["pr", "view", ...(branchOrNumber ? [String(branchOrNumber)] : []), "--json", "number,title,url,state,isDraft,baseRefName,headRefName,statusCheckRollup,mergeable,additions,deletions,changedFiles"];
+    const args = ["pr", "view", ...(branchOrNumber ? [String(branchOrNumber)] : []), "--json", PR_FIELDS];
     const v = JSON.parse(await stdout("gh", args, { cwd }));
     return v?.number ? toPullRequest(v) : null;
   } catch {
@@ -1563,7 +1568,7 @@ async function reportRepos(cfg) {
 
 async function hello(cfg) {
   const folders = foldersKey();
-  const res = await http(cfg, "POST", "/v1/agent/hello", { folders: trustedFolders(), version: VERSION, loose: looseChats() });
+  const res = await http(cfg, "POST", "/v1/agent/hello", { folders: trustedFolders(), version: VERSION, loose: looseChats(), can: ["pr"] });
   foldersSent = folders;
   if (Array.isArray(res.projects)) knownProjects = res.projects.filter((p) => p.path);
   // Requests the server thinks are running here: track them again after a restart.
@@ -1637,7 +1642,7 @@ const needAwake = () => livePreviews() > 0 || Object.values(state.runs).some((r)
 /** The files launchd's copy is made of. A new Claude Code session refreshes them when the plugin was updated. */
 // prtl.mjs and inbox.mjs: the coordinator's session runs Prtl's MCP server from here.
 // Copied in this order: what older copies don't have comes before the files that need it.
-const COPIED = ["outbox.mjs", "link.mjs", "status.mjs", "copies.mjs", "agent.mjs", "prtl.mjs", "inbox.mjs", "legacy-install.mjs", "live.mjs", "sessions.mjs", "team.mjs", "project-icons.mjs"];
+const COPIED = ["outbox.mjs", "link.mjs", "status.mjs", "copies.mjs", "pull-request.mjs", "agent.mjs", "prtl.mjs", "inbox.mjs", "legacy-install.mjs", "live.mjs", "sessions.mjs", "team.mjs", "project-icons.mjs"];
 const ownFiles = () => COPIED.map((f) => join(dirname(fileURLToPath(import.meta.url)), f));
 
 async function runAgent() {

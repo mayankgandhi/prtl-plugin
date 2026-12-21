@@ -39,7 +39,8 @@ export function lineFor({ paired, session, link, chat, waiting = [], lost = [], 
   const also = late ? ` · ${updates(late)} waiting` : "";
   if (!connected) return now - link.since < 5000 ? { tone: "off", text: `connecting${also}` } : { tone: "bad", text: `phone link down since ${clock(link.since)} · reconnecting${also}` };
   if (messages) return { tone: "ask", text: messages === 1 ? "message from your phone waiting" : `${messages} messages from your phone waiting` };
-  if (asks.some((at) => now - at < ASK_FRESH_MS)) return { tone: "ask", text: "question waiting on your phone" };
+  const open = asks.filter((at) => now - at < ASK_FRESH_MS).length;
+  if (open) return { tone: "ask", text: `${open} waiting on you` };
   if (late) return { tone: "warn", text: `connected · sending ${updates(late)}` };
   const gone = lost.filter((at) => now - at < LOST_FOR_MS).length;
   if (gone) return { tone: "warn", text: `connected · ${updates(gone)} couldn't be sent` };
@@ -47,10 +48,13 @@ export function lineFor({ paired, session, link, chat, waiting = [], lost = [], 
   return { tone: "ok", text: `on your phone · last update ${clock(chat.ok_at)}` };
 }
 
-const COLOR = { ok: 32, ask: 36, warn: 33, bad: 31, off: 90 };
-const MARK = { ok: "●", ask: "●", warn: "▲", bad: "▲", off: "○" };
-/** With a colour for the terminal; a problem is coloured whole, so it's seen. */
+/** Prtl's one-line mark and name (design/brand), in the terminal's own foreground. */
+const SIGN = "⡏⢙ prtl";
+/** Bright blue is the answer and nothing else; amber and red are trouble; with nothing to report, it's dim. [on, off] */
+const STYLE = { ask: [94, 39], warn: [33, 39], bad: [31, 39], off: [2, 22] };
+/** The line as drawn. Trouble has a shape too, so it's seen without its color. */
 export function paint({ tone, text }) {
-  const c = (s) => `\x1b[${COLOR[tone]}m${s}\x1b[39m`;
-  return `${c(MARK[tone])} Prtl · ${tone === "bad" || tone === "warn" ? c(text) : text}`;
+  const words = tone === "bad" || tone === "warn" ? `▲ ${text}` : text;
+  const style = STYLE[tone];
+  return `${SIGN}  ${style ? `\x1b[${style[0]}m${words}\x1b[${style[1]}m` : words}`;
 }

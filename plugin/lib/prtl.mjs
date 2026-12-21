@@ -5,7 +5,7 @@
 //   prtl pair [url] [name]              pair this Mac: scan the QR code (or type the word code) in Prtl, approve on the phone
 //   prtl pair --start | --wait          the same in two steps, for Claude Code (no terminal, output shown at the end)
 //   prtl pair [url] <code> [name]       pair with a 6-digit code from Prtl's Pair a Mac (older servers)
-//   prtl status [--json]                this Mac and its server (exit 1 when unpaired or unreachable)
+//   prtl status [--json]                what waits on you, this Mac and its server (exit 1 when unpaired or unreachable)
 //   prtl ask <ask.json|-> [--no-wait] [--race]   send a page, uploading local files, and wait (prints JSON)
 //   prtl upload <file…> [--json]        upload images, recordings or fonts, print their refs
 //   prtl look [set <theme.json>] [--project P] [--css|--json]   the project's Look
@@ -23,7 +23,7 @@ import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { outbox, runChat, sessionChat } from "./outbox.mjs";
 import { repoOf } from "./sessions.mjs";
-import { forgetStatus, noteAsk, noteSession } from "./status.mjs";
+import { forgetStatus, noteAsk, notePickedUp, noteSent, noteSession, sentAsks } from "./status.mjs";
 
 const CONFIG_DIR = process.env.PRTL_CONFIG_DIR ?? join(homedir(), ".config", "prtl");
 /**
@@ -40,7 +40,7 @@ const MAX_HOOK_WAIT_S = 570; // Elicitation and Prtl requests; Claude Code gives
 const LONG_WAIT_S = 86400 - 60;
 const AT_MAC_IDLE_S = 120; // touched more recently than this: you're at the Mac, so the phone isn't buzzed yet
 // Kept here, not read from plugin.json: the launchd copy of this file runs alone (plugin/test checks they match).
-const PLUGIN_VERSION = "0.5.0";
+const PLUGIN_VERSION = "0.6.0";
 const CONTRACT = 2;
 const CLIENT_HEADER = `plugin/${PLUGIN_VERSION} contract/${CONTRACT}`;
 
@@ -833,7 +833,8 @@ async function askAndWait(cfg, original, waitS, meta = LEGACY_META, { onCreated 
   let created = null;
   let stopped = false;
   // "Keep going?" after every turn isn't a question Claude waits on.
-  const asking = original.context?.source === "Stop" ? () => {} : (open) => noteAsk(CONFIG_DIR, original.context?.session_id, open);
+  const checkIn = original.context?.source === "Stop";
+  const asking = checkIn ? () => {} : (open) => noteAsk(CONFIG_DIR, original.context?.session_id, open);
   const takeBack = () => {
     asking(false);
     const reason = (meta?.contract ?? 1) >= 2 ? "settled" : "terminal";
@@ -857,6 +858,7 @@ async function askAndWait(cfg, original, waitS, meta = LEGACY_META, { onCreated 
   }
   log("asked", created.ask_id, ask.title);
   asking(true);
+  if (!checkIn) noteSent(CONFIG_DIR, created.ask_id, ask.context?.project);
   try {
     await onCreated?.(created);
   } catch (e) {
@@ -883,7 +885,10 @@ async function askAndWait(cfg, original, waitS, meta = LEGACY_META, { onCreated 
         await new Promise((r) => setTimeout(r, 2000));
         continue;
       }
-      if (env.status !== "open") return restoreAnswer(original, env, down.notes);
+      if (env.status !== "open") {
+        notePickedUp(CONFIG_DIR, [{ ...env, ask_id: created.ask_id }]);
+        return restoreAnswer(original, env, down.notes);
+      }
       asking(true); // Prtl just said so
     }
   } finally {
@@ -1000,6 +1005,9 @@ function status(cfg, input, event, detail, extra = {}) {
 
 const out = (obj) => process.stdout.write(JSON.stringify(obj));
 
+/** Prtl's one-line mark and name (design/brand), before what it says in Claude Code's transcript. */
+const SIGN = "⡏⢙ prtl  ";
+
 // ───────────────────────────── hooks ─────────────────────────────
 
 /** AskUserQuestion, on the phone while the terminal shows it too. */
@@ -1030,7 +1038,7 @@ async function turnEnded(cfg, input) {
     const coordinator = queued.from === "lead";
     const reason = coordinator ? `This came through Prtl while you were finishing. ${queued.text}` : `The owner sent this from Prtl while you were finishing (their words): ${queued.text}`;
     if (!RUN) return rewake(reason);
-    return out({ decision: "block", reason, systemMessage: `Prtl · Delivered a message from ${coordinator ? "the project's coordinator" : "the owner"}` });
+    return out({ decision: "block", reason, systemMessage: `${SIGN}Delivered a message from ${coordinator ? "the project's coordinator" : "the owner"}` });
   }
   const last = String(input.last_assistant_message ?? "").trim();
   if (RUN) {
@@ -1117,7 +1125,7 @@ const HOOKS = {
     const env = await askAndWait(cfg, ask, hookWaitSeconds(m), await serverMeta(cfg));
     if ((!env || env.status !== "answered") && RUN) return out({ hookSpecificOutput: { hookEventName: "Elicitation", action: "decline" } });
     if (!env || env.status !== "answered") return;
-    out({ hookSpecificOutput: { hookEventName: "Elicitation", action: "accept", content: env.answer }, systemMessage: `Prtl · Filled in${answeredWhere(env)}` });
+    out({ hookSpecificOutput: { hookEventName: "Elicitation", action: "accept", content: env.answer }, systemMessage: `${SIGN}Filled in${answeredWhere(env)}` });
   },
 
   /** Status for the Macs board. */
@@ -1179,7 +1187,12 @@ const HOOKS = {
       }
     };
     await Promise.all([announce(), catchup()]);
-    out({ hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: [HABIT_LINE, ...catchupLines(answers)].join("\n").slice(0, 9500) } });
+    notePickedUp(CONFIG_DIR, answers);
+    const told = answers.length ? { systemMessage: await deliveredLine(answers) } : {};
+    out({
+      hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: [HABIT_LINE, ...catchupLines(answers)].join("\n").slice(0, 9500) },
+      ...told,
+    });
   },
 };
 
@@ -1199,6 +1212,13 @@ function catchupLines(answers) {
   }
   lines.push("Act on these if they're still relevant; mention them to the user if you do.");
   return lines;
+}
+
+/** The same for the person, in the transcript: their answers got there, though nothing ran when they gave them. */
+async function deliveredLine(answers, now = new Date()) {
+  const { cut, oneLine } = await import("./terminal.mjs"); // only when there's something to say: hooks start without it
+  const what = answers.length === 1 ? `your answer to "${cut(oneLine(answers[0].title), 80)}"` : `${answers.length} of your answers`;
+  return `${SIGN}Delivered. Claude Code picked up ${what} at ${clockOf(now, now)}.`;
 }
 
 /**
@@ -1289,7 +1309,7 @@ function answersFor(questions, env) {
   return answers;
 }
 
-/** "Prtl · Answered on iPhone at 11:44 · A, Centered message": the line Claude Code shows under the tool call. */
+/** "⡏⢙ prtl  Answered on iPhone at 11:44 · A, Centered message": the line Claude Code shows under the tool call. */
 function answeredWhere(env) {
   const at = clockOf(env?.answered?.at);
   return `${env?.answered?.on ? ` on ${env.answered.on}` : ""}${at ? ` at ${at}` : ""}`;
@@ -1299,7 +1319,7 @@ function questionLine(questions, env) {
   const a = env.answer ?? {};
   if (a.answers) {
     const n = Object.keys(a.answers).length;
-    return `Prtl · Answered${answeredWhere(env)} · ${n} ${n === 1 ? "answer" : "answers"}`;
+    return `${SIGN}Answered${answeredWhere(env)} · ${n} ${n === 1 ? "answer" : "answers"}`;
   }
   const q = questions[0];
   const ids = Array.isArray(a.choices) ? a.choices : a.choice !== undefined ? [a.choice] : [];
@@ -1308,7 +1328,7 @@ function questionLine(questions, env) {
     return q?.options?.[j] ? `${letterOf(j)}, ${q.options[j].label}` : id;
   });
   if (a.other) picked.push(a.other);
-  return `Prtl · Answered${answeredWhere(env)}${questions.length === 1 && picked.length ? ` · ${picked.join("; ")}` : ""}`;
+  return `${SIGN}Answered${answeredWhere(env)}${questions.length === 1 && picked.length ? ` · ${picked.join("; ")}` : ""}`;
 }
 
 const ALWAYS_ALLOW = "Always allow {rule} in {project}"; // copy key always_allow
@@ -1500,7 +1520,7 @@ function planReply(env) {
   if (d === "approve")
     return {
       hookSpecificOutput: { hookEventName: "PermissionRequest", decision: { behavior: "allow", updatedPermissions: [{ type: "setMode", mode: "acceptEdits", destination: "session" }] } },
-      systemMessage: `Prtl · Plan approved${where}`,
+      systemMessage: `${SIGN}Plan approved${where}`,
     };
   if (d === "deny" || d === "revise")
     return {
@@ -1508,7 +1528,7 @@ function planReply(env) {
         hookEventName: "PermissionRequest",
         decision: { behavior: "deny", message: env.note ? `The owner wants changes to the plan (their words): ${env.note}` : "The owner wants changes to the plan. They gave no details: ask what to change." },
       },
-      systemMessage: `Prtl · Asked for changes to the plan${where}`,
+      systemMessage: `${SIGN}Asked for changes to the plan${where}`,
     };
   return null;
 }
@@ -1547,14 +1567,14 @@ async function planFirst(cfg, input, m) {
 function permissionReply(env, suggestion) {
   const d = env?.answer?.decision;
   const where = answeredWhere(env);
-  if (d === "approve") return { hookSpecificOutput: { hookEventName: "PermissionRequest", decision: { behavior: "allow" } }, systemMessage: `Prtl · Allowed once${where}` };
+  if (d === "approve") return { hookSpecificOutput: { hookEventName: "PermissionRequest", decision: { behavior: "allow" } }, systemMessage: `${SIGN}Allowed once${where}` };
   if (d === "always" && suggestion)
     return {
       hookSpecificOutput: {
         hookEventName: "PermissionRequest",
         decision: { behavior: "allow", updatedPermissions: [{ ...suggestion, behavior: "allow", destination: "localSettings" }] },
       },
-      systemMessage: `Prtl · Always allowed: ${suggestion.rules.map((r) => r.ruleContent ?? r.toolName).join(", ")} ·${where}`.replace(/ ·$/, ""),
+      systemMessage: `${SIGN}Always allowed: ${suggestion.rules.map((r) => r.ruleContent ?? r.toolName).join(", ")} ·${where}`.replace(/ ·$/, ""),
     };
   if (d === "deny")
     return {
@@ -1562,7 +1582,7 @@ function permissionReply(env, suggestion) {
         hookEventName: "PermissionRequest",
         decision: { behavior: "deny", message: env.note ? `Denied from Prtl. The user's note (their words): ${env.note}` : "Denied from Prtl by the user." },
       },
-      systemMessage: `Prtl · Denied${where}`,
+      systemMessage: `${SIGN}Denied${where}`,
     };
   return null;
 }
@@ -1570,8 +1590,11 @@ function permissionReply(env, suggestion) {
 /** Nobody answered in time (or it was taken back): one transcript line, and the terminal carries on. */
 function wentBack(env) {
   if (env?.status === "answered") return;
-  out({ systemMessage: `Prtl · Went back to the terminal at ${clockOf(new Date().toISOString())}. Nothing was sent.` });
+  out({ systemMessage: `${SIGN}Went back to the terminal at ${clockOf(new Date().toISOString())}. Nothing was sent.` });
 }
+
+/** A "Keep going?" page by its title: you can reply to it, but nothing waits for that, so it isn't waiting on you. */
+const CHECK_IN = /^Claude finished( in .+)?\. Keep going\?$/;
 
 /** "Keep going?" when Claude finishes; a long last message becomes a markdown block. */
 function stopAsk(input, m) {
@@ -1597,7 +1620,7 @@ function stopReply(env) {
   if (!env || env.status !== "answered") return null;
   const text = String(env.answer?.text ?? "").trim();
   if (!text || STOP_WORDS.test(text)) return null;
-  return { decision: "block", reason: `The user replied from their phone (Prtl) and wants you to keep going. Their reply, in their own words: ${text}`, systemMessage: `Prtl · Replied${answeredWhere(env)}` };
+  return { decision: "block", reason: `The user replied from their phone (Prtl) and wants you to keep going. Their reply, in their own words: ${text}`, systemMessage: `${SIGN}Replied${answeredWhere(env)}` };
 }
 
 /** An MCP server's form (elicitation) as a Prtl form; null when there's nothing to ask. */
@@ -2182,9 +2205,10 @@ async function mcpProxy() {
     if (msg.method === "initialize") protocolVersion = msg.params?.protocolVersion;
     let res;
     const waits = call === "await_answer";
+    const waiting = (open) => noteAsk(CONFIG_DIR, claudeSession(), open, msg.params.arguments?.ask_id);
     try {
       try {
-        if (waits) noteAsk(CONFIG_DIR, claudeSession(), true);
+        if (waits) waiting(true);
         res = await forward(msg);
       } catch (e) {
         if (!(idem && (call === "ask" || call === "notify"))) throw e;
@@ -2192,15 +2216,18 @@ async function mcpProxy() {
         res = await forward(msg);
       }
     } catch (e) {
-      if (waits) noteAsk(CONFIG_DIR, claudeSession(), false);
+      if (waits) waiting(false);
       if (hasId) write({ jsonrpc: "2.0", id: msg.id, error: { code: -32603, message: `Can't reach your Prtl server at ${hostOf(cfg.url)}. Check the address, then try again. (${e.message})` } });
       return;
     }
-    if (waits) noteAsk(CONFIG_DIR, claudeSession(), res.json?.result?.structuredContent?.status === "open");
+    if (waits) waiting(res.json?.result?.structuredContent?.status === "open");
     if (res.status === 202 || !hasId) return;
     const reply = res.json;
     if (!reply || typeof reply !== "object") return write({ jsonrpc: "2.0", id: msg.id, error: { code: -32603, message: `Prtl server replied ${res.status}` } });
     const result = reply.result;
+    const said = result?.isError ? null : result?.structuredContent;
+    if (call === "ask" && said?.ask_id) noteSent(CONFIG_DIR, said.ask_id, original?.context?.project);
+    if (said && ["ask", "await_answer", "get_answer", "list_answers"].includes(call)) notePickedUp(CONFIG_DIR, said.answers ?? [said]);
     if (result && !result.isError && (call === "ask" || call === "notify") && notes.length) {
       const sc = result.structuredContent;
       if (call === "ask" && sc?.ask_id) rememberDowngrade(sc.ask_id, original, notes, sc.expires_at);
@@ -2229,13 +2256,18 @@ async function mcpProxy() {
 }
 
 // ───────────────────────────── terminal ─────────────────────────────
-// Prtl's own lines are blue (SGR 34), waiting is dim (2), warnings yellow (33), errors red (31); everything else stays
-// the terminal's default. NO_COLOR, a pipe or --json prints plain text.
+// Prtl's own lines keep the terminal's foreground. Bright blue (SGR 94) is the answer and nothing else, secondary words
+// are dim (2), a name that leads a row is bold (1), warnings are yellow (33) and errors red (31). NO_COLOR, TERM=dumb, a
+// pipe or --json prints plain text.
 
-const SGR = { prtl: 34, dim: 2, warn: 33, bad: 31 };
+const SGR = { answer: 94, strong: 1, dim: 2, warn: 33, bad: 31 };
 let PLAIN = false;
-const paint = (stream, role, text) => (!PLAIN && stream.isTTY && !process.env.NO_COLOR && SGR[role] ? `\x1b[${SGR[role]}m${text}\x1b[0m` : text);
-const say = (role, text) => console.log(paint(process.stdout, role, text));
+const colored = (stream) => !PLAIN && !!stream.isTTY && !process.env.NO_COLOR && process.env.TERM !== "dumb";
+const paint = (stream, role, text) => (SGR[role] && colored(stream) ? `\x1b[${SGR[role]}m${text}\x1b[0m` : text);
+const styled = (role, text) => paint(process.stdout, role, text);
+/** How to draw on this terminal: a pipe has no width, so nothing is cut short for it. */
+const screen = () => ({ width: process.stdout.columns || Infinity, paint: styled });
+const say = (role, text) => console.log(styled(role, text));
 const note = (role, text) => console.error(paint(process.stderr, role, text));
 
 /** An error whose message is already worded for the person: printed as is, in red, exit 1. */
@@ -2257,7 +2289,9 @@ function told(e, what = "") {
     return new Told(`Prtl refused the ${what || "page"}: ${list.join("; ")}. Fix ${errors.length === 1 ? "that field" : "those fields"} and send it again.`);
   }
   const hint = e.body?.error?.hint;
-  return new Told(`${e.message}${hint ? `. ${hint}` : ""}`);
+  if (e.status >= 500 && !hint) return new Told(`Your Prtl server had a problem (${e.status}). Try again in a minute.`);
+  // A message can end in the hint already ("Prtl paused this agent. Take your default and carry on.").
+  return new Told(!hint || e.message.includes(hint) ? e.message : `${e.message.replace(/\.$/, "")}. ${hint}`);
 }
 
 // ───────────────────────────── projects ─────────────────────────────
@@ -2373,8 +2407,13 @@ async function pairByApproval(url, machine, { startOnly }) {
   });
   if (!start?.device_code || !start.user_code) throw new Told(UNREACHABLE);
   const expiresS = Math.min(Number(start.expires_in) || PAIR_MAX_WAIT_S, PAIR_MAX_WAIT_S);
-  const color = !!process.stdout.isTTY && !process.env.NO_COLOR && !PLAIN;
-  for (const line of await pairScreen(start, { color })) console.log(line);
+  // A person at a terminal, unless the installer already told them what to do. A pipe starts with the code to scan.
+  if (process.stdout.isTTY && !startOnly && !process.env.PRTL_INSTALLER) {
+    const { head } = await import("./terminal.mjs");
+    const words = [`${styled("strong", "prtl")}  Pair ${machine}`, styled("dim", "Scan this with your phone, then approve it"), styled("dim", hostOf(url))];
+    console.log(["", ...head("waiting", words, screen()), ""].join("\n"));
+  }
+  for (const line of await pairScreen(start, { color: colored(process.stdout) })) console.log(line);
   const pending = { url, device_code: start.device_code, machine, user_code: start.user_code, interval: start.interval ?? 3, expires_at: Date.now() + expiresS * 1000 };
   if (startOnly) {
     mkdirSync(CONFIG_DIR, { recursive: true, mode: 0o700 });
@@ -2476,10 +2515,15 @@ async function printStatus(cfg, { json }) {
   } catch (e) {
     throw told(e);
   }
-  const meta = await serverMeta(cfg, { fresh: true });
+  if (!m?.machine) throw new Told(UNREACHABLE); // something answered, but it isn't Prtl
   const running = agentRunning();
-  let projects = null;
-  if (running) projects = await http(cfg, "GET", "/v1/agent/projects", undefined, { timeoutMs: 2500 }).then((r) => r?.projects ?? null).catch(() => null);
+  const read = (path, field) => http(cfg, "GET", path, undefined, { timeoutMs: 2500 }).then((r) => (Array.isArray(r?.[field]) ? r[field] : null), () => null);
+  const [meta, projects, open] = await Promise.all([
+    serverMeta(cfg, { fresh: true }),
+    running || !json ? read("/v1/agent/projects", "projects") : null,
+    // Only the open ones: reading an answer from here tells Prtl that Claude has it.
+    json ? null : read("/v1/answers?status=open&limit=500", "answers"),
+  ]);
   if (json) {
     console.log(
       JSON.stringify(
@@ -2500,13 +2544,36 @@ async function printStatus(cfg, { json }) {
     );
     return;
   }
-  say("prtl", `Prtl · ${hostOf(cfg.url)} · contract ${meta.contract}`);
-  if (meta.contract < CONTRACT) say("warn", "This server is older than this plugin: pages are sent simpler until it's updated");
-  say("prtl", `This Mac: ${m.machine}`);
-  if (m.account?.name || m.account?.email) say("prtl", `Account: ${m.account.name || m.account.email}`);
-  if (m.paused) say("warn", `${m.machine} is paused in Prtl: asks are refused until you resume it in Agents`);
-  else if (m.muted) say("prtl", `${m.machine} is muted in Prtl: pages arrive without a notification`);
-  say("prtl", `Prtl agent: ${running ? "running" : "not running"}${Array.isArray(projects) ? ` · ${projects.length} ${projects.length === 1 ? "project" : "projects"}` : ""}`);
+  const sent = sentAsks(CONFIG_DIR);
+  const midnight = new Date().setHours(0, 0, 0, 0);
+  const today = [...sent].filter(([, a]) => a.delivered >= midnight).sort(([, a], [, b]) => b.delivered - a.delivered);
+  // Their titles come from Prtl. These were picked up already, so reading them changes nothing there.
+  const delivered = await Promise.all(
+    today.slice(0, 3).map(([id, a]) => http(cfg, "GET", `/v1/asks/${id}`, undefined, { timeoutMs: 2500 }).then((env) => ({ title: env?.title, project: a.project, at: a.delivered }), () => null)),
+  );
+  const waiting = open
+    ?.filter((a) => a.status === "open" && a.preset !== "fyi" && !CHECK_IN.test(a.title) && !a.tags?.includes("with-lead")) // with-lead: the project's coordinator has it first
+    .map((a) => ({ title: a.title, project: sent.get(a.ask_id)?.project, at: sent.get(a.ask_id)?.at, until: clockOf(a.expires_at) }))
+    .reverse();
+  const warnings = [];
+  if (m.paused) warnings.push(["warn", `${m.machine} is paused in Prtl: asks are refused until you resume it in Agents`]);
+  else if (m.muted) warnings.push(["prtl", `${m.machine} is muted in Prtl: pages arrive without a notification`]);
+  if (meta.contract < CONTRACT) warnings.push(["warn", "This server is older than this plugin: pages are sent simpler until it's updated"]);
+  const { statusLines } = await import("./terminal.mjs");
+  const facts = {
+    waiting: waiting ?? null,
+    delivered: delivered.filter((a) => a?.title),
+    today: today.length,
+    projects: projects?.map((p) => ({ name: p.name, names: [p.name, p.slug, basename(p.path ?? "")] })) ?? null,
+    machine: m.machine,
+    kind: m.kind,
+    host: hostOf(cfg.url),
+    contract: meta.contract,
+    running,
+    account: m.account?.name || m.account?.email,
+    warnings,
+  };
+  console.log(["", ...statusLines(facts, screen()), ""].join("\n"));
 }
 
 // ───────────────────────────── Looks ─────────────────────────────
@@ -2593,7 +2660,7 @@ function defaultPhrase(ask) {
   return `then ${d} applies`;
 }
 
-/** The closing line: "Prtl · Answered on iPhone at 11:44 · 4 answers, 2 notes". Pure. */
+/** The closing line: "Answered on iPhone at 11:44 · 4 answers, 2 notes". Pure. */
 function closingLine(env, original) {
   const parts = [];
   if (env.status === "answered") {
@@ -2607,7 +2674,7 @@ function closingLine(env, original) {
     } else if (env.summary) parts.push(env.summary);
   } else if (env.status === "expired") parts.push(env.summary ?? `Nobody answered in time; the default (${env.if_unanswered}) applies`);
   else parts.push(env.summary ?? `Withdrawn: ${env.withdrawn_reason ?? ""}`.trim());
-  return `Prtl · ${parts.join(" · ")}`;
+  return parts.join(" · ");
 }
 
 async function prtlAsk(cfg, args) {
@@ -2646,11 +2713,14 @@ async function prtlAsk(cfg, args) {
     if (stopping) process.exit(130);
     throw told(e);
   }
+  noteSent(CONFIG_DIR, created.ask_id, ask.context?.project);
   if (noWait) return console.log(JSON.stringify(notes.length ? { ...created, downgraded: notes } : created, null, 2));
   if (stopping) return withdraw();
   const where = String(created.page_url ?? "").replace(/^https?:\/\//, "");
   const expires = clockOf(created.expires_at);
-  note("dim", `Waiting for your answer · ${where}${race ? " · also open on this Mac's decide page" : expires ? ` · expires ${expires}, ${defaultPhrase(ask)}` : ""}`);
+  const { CELL } = await import("./terminal.mjs");
+  const tell = (cell, role, text) => console.error(`${paint(process.stderr, cell === "idle" ? "dim" : "answer", CELL[cell])} ${paint(process.stderr, role, text)}`);
+  tell("waiting", "dim", `Waiting for your answer · ${where}${race ? " · also open on this Mac's decide page" : expires ? ` · expires ${expires}, ${defaultPhrase(ask)}` : ""}`);
   function withdraw() {
     const local = race && has(meta, "also_open_on");
     const reason = local ? "local_page" : encodeURIComponent(`Answered on ${cfg.machine ?? "the Mac"} instead`);
@@ -2674,8 +2744,9 @@ async function prtlAsk(cfg, args) {
       continue;
     }
     if (env.status !== "open") {
+      notePickedUp(CONFIG_DIR, [{ ...env, ask_id: created.ask_id }]);
       const restored = restoreAnswer(original, env, notes);
-      note("prtl", closingLine(restored, original));
+      tell(env.status === "answered" ? "delivered" : "idle", "prtl", closingLine(restored, original));
       console.log(JSON.stringify(restored, null, 2));
       return;
     }
@@ -2891,12 +2962,11 @@ async function fromPage(args) {
 
 // ───────────────────────────── CLI ─────────────────────────────
 
-const HELP = `Prtl for Claude Code ${PLUGIN_VERSION}
-
+const HELP = `
   prtl pair [url] [name]              pair this Mac: scan the QR code in Prtl (or type the word code), then approve
   prtl pair --start | --wait          the same in two steps (for Claude Code: --start prints the code and returns)
   prtl pair [url] <code> [name]       pair with a 6-digit code from Prtl's Pair a Mac (older servers)
-  prtl status [--json]                this Mac and its server; exits 1 when unpaired or unreachable
+  prtl status [--json]                what waits on you, this Mac and its server; exits 1 when unpaired or unreachable
   prtl ask <ask.json|-> [--no-wait] [--race]
                                         send a page (local files upload) and wait; prints the answer as JSON
   prtl upload <file…> [--json]        upload images, recordings or fonts; prints one ref per line
@@ -2907,6 +2977,11 @@ const HELP = `Prtl for Claude Code ${PLUGIN_VERSION}
   prtl unpair                         forget this Mac's token
   prtl agent [on|off|status|run]      the Prtl agent: runs requests from Prtl's project pages
   prtl project [add [folder]|list]    make this folder a Prtl project`;
+
+async function help() {
+  const { head } = await import("./terminal.mjs");
+  console.log(["", ...head("answered", [`Prtl for Claude Code ${PLUGIN_VERSION}`, styled("dim", "The answer layer for your agents.")], screen()), HELP].join("\n"));
+}
 
 async function main(argv) {
   const [cmd, ...args] = argv;
@@ -2940,7 +3015,7 @@ async function main(argv) {
   if (args.includes("--json")) PLAIN = true;
   if (cmd === "pair") return pair(args);
   if (cmd === "ask" && args.includes("--from-page")) return fromPage(args); // builds a file; needs no server
-  if (!cmd || cmd === "help" || cmd === "--help" || cmd === "-h") return console.log(HELP);
+  if (!cmd || cmd === "help" || cmd === "--help" || cmd === "-h") return help();
 
   const cfg = loadConfig();
   if (!cfg) throw new Told(NOT_PAIRED);
@@ -2951,7 +3026,7 @@ async function main(argv) {
   if (cmd === "look") return look(cfg, args);
   if (cmd === "ask") return prtlAsk(cfg, args);
   if (cmd === "unpair") return unpair(cfg);
-  console.log(HELP);
+  return help();
 }
 
 /**
@@ -2984,7 +3059,7 @@ export { questionsToAsk, answersFor, permissionAsk, permissionReply, ruleSuggest
 export { downgrade, restoreAnswer, foldOption, LEGACY_META, PLUGIN_VERSION, CONTRACT, CLIENT_HEADER, serverMeta, createAsk };
 export { collectUploads, artifactArgs, titleOf, sendingLine, parsePairArgs, pairedLines, pairScreen, told, TOKEN_EXPIRED, PrtlError, lookLine, defaultPhrase, closingLine, clockOf, FileProblem };
 export { stepGroup, stepData, newMessages, todosFor, takeInbox, planAsk, planReply, ruleText, detectRun, chatEvent, postMessages };
-export { unifiedDiff, editDiff, questionLine, HABIT_LINE, catchupLines, askFromPage, parseHtml };
+export { unifiedDiff, editDiff, questionLine, HABIT_LINE, catchupLines, deliveredLine, CHECK_IN, SIGN, askFromPage, parseHtml };
 
 function isMain() {
   try {

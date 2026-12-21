@@ -1,7 +1,9 @@
 {
   "name": "prtl",
-  "version": "0.5.0",
-  "description": "Answer Claude Code's questions and permission prompts from your phone or the terminal, and send pages (JSON, tables, diffs, screenshots) for typed answers instead of copy-paste.",
+  "displayName": "Prtl",
+  "version": "0.6.0",
+  "description": "The answer layer for your agents. Answer Claude Code's questions and permission prompts from your phone or the terminal, and send pages (JSON, tables, diffs, screenshots) for typed answers instead of copy-paste.",
+  "icon": ".claude-plugin/icon.png",
   "author": { "name": "Mayank" },
   "keywords": ["prtl", "phone", "away", "approvals", "human-in-the-loop"]
 }

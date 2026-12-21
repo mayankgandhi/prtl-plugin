@@ -37,16 +37,17 @@ poster. Say in `alt` what moves.
 
 ## An SVG diagram, for architecture and flows
 
-Draw boxes and arrows in `currentColor` and the Look's variables, so the diagram reads in light and dark:
+Draw boxes and arrows in `currentColor`, so the diagram reads in light and dark. Keep `var(--look-accent)` for the one
+part you're asking about:
 
 ```html
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 393 120" font-family="var(--look-font-text)">
   <rect x="8" y="40" width="110" height="40" rx="8" fill="none" stroke="currentColor"/>
   <text x="63" y="65" text-anchor="middle" fill="currentColor" font-size="13">Apps</text>
-  <path d="M118 60H262" stroke="var(--look-accent)" stroke-width="2" marker-end="url(#arrow)"/>
+  <path d="M118 60H262" stroke="currentColor" stroke-width="2" marker-end="url(#arrow)"/>
   <rect x="270" y="40" width="115" height="40" rx="8" fill="none" stroke="currentColor"/>
   <text x="327" y="65" text-anchor="middle" fill="currentColor" font-size="13">/v1/sync</text>
-  <defs><marker id="arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" orient="auto"><path d="M0 0L8 4L0 8z" fill="var(--look-accent)"/></marker></defs>
+  <defs><marker id="arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" orient="auto"><path d="M0 0L8 4L0 8z" fill="currentColor"/></marker></defs>
 </svg>
 ```
 
@@ -70,4 +71,4 @@ run. See [canvas.md](canvas.md) and start from [canvas-template.html](canvas-tem
 ## Version 2, with a before/after
 
 When the person asks for changes ("Fix and show me again"), fix them and send the new version with `follows` set to the
-earlier `ask_id`. The page shows the two versions side by side, and the old page leaves Needs you.
+earlier `ask_id`. The page shows the two versions side by side, and the old page stops waiting.
