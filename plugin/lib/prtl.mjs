@@ -16,12 +16,12 @@
 //   prtl project [add [folder]|list]    make this folder a Prtl project (a page for the app, requests run here)
 
 import { readFileSync, writeFileSync, mkdirSync, existsSync, appendFileSync, rmSync, statSync, copyFileSync, realpathSync, openSync, readSync, closeSync, renameSync } from "node:fs";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { homedir, hostname } from "node:os";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
-import { outbox, runChat, sessionChat } from "./outbox.mjs";
+import { ANSWERS, outbox, runChat, sessionChat } from "./outbox.mjs";
 import { repoOf } from "./sessions.mjs";
 import { forgetStatus, noteAsk, notePickedUp, noteSent, noteSession, sentAsks } from "./status.mjs";
 
@@ -40,7 +40,7 @@ const MAX_HOOK_WAIT_S = 570; // Elicitation and Prtl requests; Claude Code gives
 const LONG_WAIT_S = 86400 - 60;
 const AT_MAC_IDLE_S = 120; // touched more recently than this: you're at the Mac, so the phone isn't buzzed yet
 // Kept here, not read from plugin.json: the launchd copy of this file runs alone (plugin/test checks they match).
-const PLUGIN_VERSION = "0.6.0";
+const PLUGIN_VERSION = "0.7.0";
 const CONTRACT = 2;
 const CLIENT_HEADER = `plugin/${PLUGIN_VERSION} contract/${CONTRACT}`;
 
@@ -796,6 +796,34 @@ async function takeMessages(sessionId, cwd) {
 }
 const takeInbox = async (sessionId, cwd) => (await takeMessages(sessionId, cwd))?.text ?? null;
 
+/** Answers in hand that Claude hasn't been given yet. */
+const IN_HAND = [];
+/** `envs`: as the server gave them. One that doesn't say `say_got` (an older server) counts as told already. */
+function inHand(envs) {
+  for (const { say_got, in_inbox: m, ask_id } of envs.filter(Boolean)) {
+    if (!say_got) continue;
+    IN_HAND.push(ask_id);
+    // The same answer, on its way through the session's inbox: not from there as well.
+    if (m && /^[A-Za-z0-9_-]{1,100}$/.test(m.session_id) && Number.isInteger(m.event_seq)) rmSync(join(CONFIG_DIR, "inbox", m.session_id, `${m.event_seq}.json`), { force: true });
+  }
+}
+/**
+ * What this process wrote is out (a write's callback): only now are the answers in it Claude's, and Prtl may stop looking
+ * for another way to bring them. Claude Code reads a hook when it ends, so this only saves it: a process of its own
+ * takes it to Prtl, and the agent does if that fails. Never heard, Prtl tells Claude once more, which beats not at all.
+ */
+function isOut(err) {
+  if (err || !IN_HAND.length) return;
+  try {
+    BOX.save(ANSWERS, loadConfig(), "/v1/answers/got", { ids: IN_HAND.splice(0) });
+    spawn(process.execPath, [fileURLToPath(import.meta.url), "hook", "SayGot"], { detached: true, stdio: "ignore" })
+      .on("error", (e) => log("got error", e.message))
+      .unref();
+  } catch (e) {
+    log("got error", e.message);
+  }
+}
+
 // ───────────────────────────── this Mac ─────────────────────────────
 
 /** This Mac as the server knows it, cached for a few seconds so hooks stay fast. */
@@ -868,6 +896,11 @@ async function askAndWait(cfg, original, waitS, meta = LEGACY_META, { onCreated 
     takeBack();
     return new Promise(() => {}); // exits once the page is taken back
   }
+  const took = (env) => {
+    notePickedUp(CONFIG_DIR, [{ ...env, ask_id: created.ask_id }]);
+    inHand([env]);
+    return restoreAnswer(original, env, down.notes);
+  };
   const deadline = Date.now() + waitS * 1000;
   let holding = held;
   try {
@@ -879,17 +912,26 @@ async function askAndWait(cfg, original, waitS, meta = LEGACY_META, { onCreated 
       const left = Math.max(1, Math.min(40, Math.floor((deadline - Date.now()) / 1000)));
       let env;
       try {
-        env = await http(cfg, "GET", `/v1/asks/${created.ask_id}?wait=${left}&via=hook`, undefined, { timeoutMs: (left + 15) * 1000 });
+        const timeoutMs = Math.min(left * 1000 + 15_000, deadline - Date.now() + 8000);
+        env = await http(cfg, "GET", `/v1/asks/${created.ask_id}?wait=${left}&via=hook&says=1`, undefined, { timeoutMs });
       } catch (e) {
         log("poll error", String(e.message ?? e));
         await new Promise((r) => setTimeout(r, 2000));
         continue;
       }
-      if (env.status !== "open") {
-        notePickedUp(CONFIG_DIR, [{ ...env, ask_id: created.ask_id }]);
-        return restoreAnswer(original, env, down.notes);
-      }
+      if (env.status !== "open") return took(env);
       asking(true); // Prtl just said so
+    }
+    // Nobody answered in time, as far as this knows: the Mac may have slept through the answer. Taking the question back
+    // asks once more, and hands it to the terminal only when there's none.
+    for (const until = Date.now() + 10_000; ; await new Promise((r) => setTimeout(r, 1000))) {
+      try {
+        const env = await http(cfg, "DELETE", `/v1/asks/${created.ask_id}?reason=terminal&says=1`, undefined, { timeoutMs: 4000 });
+        return env?.status === "answered" ? took(env) : null;
+      } catch (e) {
+        log("give up error", String(e.message ?? e));
+        if (e.status < 500 || Date.now() > until) return null;
+      }
     }
   } finally {
     asking(false);
@@ -897,11 +939,6 @@ async function askAndWait(cfg, original, waitS, meta = LEGACY_META, { onCreated 
     process.off("SIGINT", onSignal);
     process.off("SIGHUP", onSignal);
   }
-  // Nobody answered in time: hand the question back to the terminal.
-  try {
-    await http(cfg, "DELETE", `/v1/asks/${created.ask_id}?reason=terminal`, undefined, { timeoutMs: 4000 });
-  } catch {}
-  return null;
 }
 
 // ───────────────────────────── presence (macOS) ─────────────────────────────
@@ -1003,7 +1040,7 @@ function status(cfg, input, event, detail, extra = {}) {
   );
 }
 
-const out = (obj) => process.stdout.write(JSON.stringify(obj));
+const out = (obj) => process.stdout.write(JSON.stringify(obj), isOut);
 
 /** Prtl's one-line mark and name (design/brand), before what it says in Claude Code's transcript. */
 const SIGN = "⡏⢙ prtl  ";
@@ -1026,19 +1063,19 @@ async function askQuestions(cfg, input, m) {
 
 /** An asyncRewake hook that exits 2 wakes Claude with what it wrote to stderr. */
 function rewake(text) {
-  process.stderr.write(text);
+  process.stderr.write(text, isOut);
   process.exitCode = 2;
 }
 
 async function turnEnded(cfg, input) {
   // The owner's message from Prtl that hasn't reached it yet: it goes on instead of stopping (and there's no result).
   const queued = await takeMessages(input.session_id, input.cwd);
-  if (queued?.text) {
+  if (queued) {
     if (RUN || (await sharing(cfg))) await postMessages(cfg, input);
     const coordinator = queued.from === "lead";
-    const reason = coordinator ? `This came through Prtl while you were finishing. ${queued.text}` : `The owner sent this from Prtl while you were finishing (their words): ${queued.text}`;
+    const reason = (await import("./inbox.mjs")).wordsOf(queued, "finishing");
     if (!RUN) return rewake(reason);
-    return out({ decision: "block", reason, systemMessage: `${SIGN}Delivered a message from ${coordinator ? "the project's coordinator" : "the owner"}` });
+    return out({ decision: "block", reason, systemMessage: `${SIGN}Delivered ${!queued.text ? "the owner's answer" : `a message from ${coordinator ? "the project's coordinator" : "the owner"}`}` });
   }
   const last = String(input.last_assistant_message ?? "").trim();
   if (RUN) {
@@ -1072,6 +1109,10 @@ async function turnEnded(cfg, input) {
 }
 
 const HOOKS = {
+  /** Not one of Claude Code's: what isOut starts. */
+  async SayGot(cfg) {
+    await deliver(cfg, ANSWERS);
+  },
   /**
    * A Prtl request or coordinator never acts for the owner. Its own Prtl tools are refused by the server (./act.ts
    * there), but a connector the owner allowed to work for them (in the Claude app, say) is loaded in a request too.
@@ -1181,13 +1222,17 @@ const HOOKS = {
     let answers = [];
     const catchup = async () => {
       try {
-        answers = (await http(cfg, "GET", `/v1/catchup?cwd=${encodeURIComponent(input.cwd ?? "")}`, undefined, { timeoutMs: 3000 })).answers ?? [];
+        const who = new URLSearchParams({ cwd: input.cwd ?? "", session: input.session_id ?? "", ...(RUN ? { run: RUN } : {}), says: "1" });
+        answers = (await http(cfg, "GET", `/v1/catchup?${who}`, undefined, { timeoutMs: 3000 })).answers ?? [];
       } catch (e) {
         log("catchup error", e.message);
       }
     };
     await Promise.all([announce(), catchup()]);
+    // As many as Claude is shown; the others come another way.
+    while (answers.length > 1 && [HABIT_LINE, ...catchupLines(answers)].join("\n").length > 9500) answers.pop();
     notePickedUp(CONFIG_DIR, answers);
+    inHand(answers);
     const told = answers.length ? { systemMessage: await deliveredLine(answers) } : {};
     out({
       hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: [HABIT_LINE, ...catchupLines(answers)].join("\n").slice(0, 9500) },
@@ -1204,7 +1249,11 @@ const HABIT_LINE =
 function catchupLines(answers) {
   if (!answers?.length) return [];
   const lines = ["", `While no session was running here, the user answered ${answers.length} earlier ${answers.length === 1 ? "question" : "questions"} through Prtl:`];
-  for (const a of answers.slice(0, 10)) {
+  for (const a of answers) {
+    if (a.told) {
+      lines.push(a.told);
+      continue;
+    }
     // The summary says it in words; values (edits, fields, picks) still come as JSON so nothing is lost.
     const simple = a.answer && typeof a.answer === "object" && Object.keys(a.answer).every((k) => k === "decision");
     const what = a.summary ? `${a.summary}${simple || a.answer == null ? "" : ` · ${JSON.stringify(a.answer)}`}` : JSON.stringify(a.answer);
@@ -2737,7 +2786,7 @@ async function prtlAsk(cfg, args) {
   for (;;) {
     let env;
     try {
-      env = await http(cfg, "GET", `/v1/asks/${created.ask_id}?wait=40`, undefined, { timeoutMs: 60000 });
+      env = await http(cfg, "GET", `/v1/asks/${created.ask_id}?wait=40&says=1`, undefined, { timeoutMs: 60000 });
     } catch (e) {
       if (Date.now() > giveUpAt) throw told(e);
       await new Promise((r) => setTimeout(r, 3000));
@@ -2745,9 +2794,10 @@ async function prtlAsk(cfg, args) {
     }
     if (env.status !== "open") {
       notePickedUp(CONFIG_DIR, [{ ...env, ask_id: created.ask_id }]);
+      inHand([env]);
       const restored = restoreAnswer(original, env, notes);
       tell(env.status === "answered" ? "delivered" : "idle", "prtl", closingLine(restored, original));
-      console.log(JSON.stringify(restored, null, 2));
+      process.stdout.write(`${JSON.stringify(restored, null, 2)}\n`, isOut);
       return;
     }
     asking(true);
@@ -3003,6 +3053,8 @@ async function main(argv) {
     }
     try {
       await HOOKS[event](cfg, input);
+      // An answer that needs no words (the terminal's prompt stays) is taken too, after whatever was written.
+      if (IN_HAND.length) process.stderr.write("", () => process.stdout.write("", isOut));
     } catch (e) {
       // Fail open: whatever went wrong, Claude Code carries on as if Prtl weren't here.
       log(event, "error", e.message ?? String(e));

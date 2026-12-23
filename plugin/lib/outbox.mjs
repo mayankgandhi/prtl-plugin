@@ -31,6 +31,8 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const NAME = /^(\d{13})-(\d+)-(\d+)-([\w-]+)\.(new|sent)(\d+)\.json$/;
 const CHAT = /^(run_[A-Za-z0-9]+|s-[A-Za-z0-9_-]{1,100})$/;
 
+/** Which answers Claude has: a folder of their own, so no chat's updates hold them back. */
+export const ANSWERS = "s-answers";
 export const runChat = (runId) => runId;
 export const sessionChat = (sessionId) => `s-${sessionId}`;
 
@@ -60,7 +62,7 @@ function writeWhole(dir, name, value) {
 }
 
 /** Kinds a server from before event ids takes twice without showing them twice. */
-const knownTwice = (entry) => ["message", "todos", "delivered", "session", "start", "ended", "gone"].includes(entry.body.kind) || (entry.body.kind === "result" && entry.path.startsWith("/v1/runs/"));
+const knownTwice = (entry) => entry.path === "/v1/answers/got" || ["message", "todos", "delivered", "session", "start", "ended", "gone"].includes(entry.body.kind) || (entry.body.kind === "result" && entry.path.startsWith("/v1/runs/"));
 
 /** It never left this Mac, so it can't have arrived. */
 const NOT_SENT = new Set(["ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN", "ENETUNREACH", "EHOSTUNREACH", "ENETDOWN", "UND_ERR_CONNECT_TIMEOUT"]);

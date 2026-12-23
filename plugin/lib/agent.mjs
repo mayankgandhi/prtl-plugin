@@ -516,6 +516,27 @@ function madeNothing(dir) {
   return readdirSync(dir).every((n) => n === ".prtl" || n === ".claude" || n === ".DS_Store");
 }
 
+/** Merges under way, by what they merge. */
+const merging = new Map();
+async function mergePullRequest(cmd) {
+  const cwd = firstFolder([cmd.cwd, state.runs[cmd.run_id]?.cwd, cmd.path]) ?? cmd.cwd;
+  if (!cwd || !existsSync(cwd)) return { ok: false, error: `The request's folder ${cwd ?? "(unknown)"} is gone on this Mac` };
+  if (!cmd.number) return { ok: false, error: "There's no pull request to merge" };
+  let method = ["merge", "squash", "rebase"].includes(cmd.method) ? cmd.method : null;
+  try {
+    if (!method) {
+      const allowed = JSON.parse(await stdout("gh", ["repo", "view", "--json", "mergeCommitAllowed,squashMergeAllowed,rebaseMergeAllowed"], { cwd }));
+      method = allowed.mergeCommitAllowed ? "merge" : allowed.squashMergeAllowed ? "squash" : allowed.rebaseMergeAllowed ? "rebase" : null;
+      if (!method) return { ok: false, error: "This repository allows no merge method" };
+    }
+    // Only the commit whose checks were looked at: GitHub refuses when another came in since.
+    await stdout("gh", ["pr", "merge", String(cmd.number), `--${method}`, ...(cmd.head ? ["--match-head-commit", String(cmd.head)] : [])], { cwd, timeout: 120_000 });
+  } catch (e) {
+    return { ok: false, error: e.code === "ENOENT" ? "The GitHub CLI isn't installed on this Mac: brew install gh" : String(e.text ?? e.message).trim().split("\n").slice(-2).join(" ").slice(0, 400) };
+  }
+  return { ok: true, pr: await pullRequestOf(cwd, String(cmd.number)) };
+}
+
 const HANDLERS = {
   async start(cfg, cmd) {
     if (cmd.loose) return startLoose(cfg, cmd);
@@ -675,7 +696,7 @@ const HANDLERS = {
     mkdirSync(box, { recursive: true, mode: 0o700 });
     const file = join(box, `${seq}.json`);
     const tmp = join(INBOX, `${sid}-${seq}.${process.pid}.tmp`);
-    writeFileSync(tmp, JSON.stringify({ event_seq: seq, text: String(cmd.text ?? ""), attachments: saved.map((s) => s.path), ...(cwd ? { cwd } : {}), ...(cmd.from === "lead" ? { from: "lead" } : {}), at: new Date().toISOString() }), { mode: 0o600 });
+    writeFileSync(tmp, JSON.stringify({ event_seq: seq, text: String(cmd.text ?? ""), attachments: saved.map((s) => s.path), ...(cwd ? { cwd } : {}), ...(cmd.from === "lead" ? { from: "lead" } : {}), ...(cmd.about === "answer" ? { about: "answer" } : {}), at: new Date().toISOString() }), { mode: 0o600 });
     renameSync(tmp, file);
     state.injects[`${sid}-${cmd.event_seq}`] = { run_id: cmd.run_id ?? null, cwd, at: Date.now() };
     saveState();
@@ -699,22 +720,11 @@ const HANDLERS = {
   /** The pull request as GitHub has it now, whether or not the request's worktree is still here. */
   pr: (cfg, cmd) => lookAtPullRequest(cmd, { stdout, map: toPullRequest }),
 
-  async merge(cfg, cmd) {
-    const cwd = firstFolder([cmd.cwd, state.runs[cmd.run_id]?.cwd, cmd.path]) ?? cmd.cwd;
-    if (!cwd || !existsSync(cwd)) return { ok: false, error: `The request's folder ${cwd ?? "(unknown)"} is gone on this Mac` };
-    if (!cmd.number) return { ok: false, error: "There's no pull request to merge" };
-    let method = ["merge", "squash", "rebase"].includes(cmd.method) ? cmd.method : null;
-    try {
-      if (!method) {
-        const allowed = JSON.parse(await stdout("gh", ["repo", "view", "--json", "mergeCommitAllowed,squashMergeAllowed,rebaseMergeAllowed"], { cwd }));
-        method = allowed.mergeCommitAllowed ? "merge" : allowed.squashMergeAllowed ? "squash" : allowed.rebaseMergeAllowed ? "rebase" : null;
-        if (!method) return { ok: false, error: "This repository allows no merge method" };
-      }
-      await stdout("gh", ["pr", "merge", String(cmd.number), `--${method}`], { cwd, timeout: 120_000 });
-    } catch (e) {
-      return { ok: false, error: e.code === "ENOENT" ? "The GitHub CLI isn't installed on this Mac: brew install gh" : String(e.text ?? e.message).trim().split("\n").slice(-2).join(" ").slice(0, 400) };
-    }
-    return { ok: true, pr: await pullRequestOf(cwd, String(cmd.number)) };
+  /** Sent again after a short drop, while the first is still at it: it's the same merge, and says how that one went. */
+  merge(cfg, cmd) {
+    const key = JSON.stringify([cmd.run_id, cmd.number, cmd.method, cmd.head]);
+    if (!merging.has(key)) merging.set(key, mergePullRequest(cmd).finally(() => merging.delete(key)));
+    return merging.get(key);
   },
 
   /** Takes back a rule added with "always allow" from Prtl. */
@@ -1021,6 +1031,7 @@ export function toPullRequest(v) {
     draft: !!v.isDraft,
     base: String(v.baseRefName ?? ""),
     head: String(v.headRefName ?? ""),
+    head_sha: v.headRefOid ? String(v.headRefOid) : null,
     checks: { state: !counted ? "none" : failed ? "failing" : pending ? "pending" : "passing", passed, failed, pending, items },
     mergeable: v.mergeable === "MERGEABLE" ? "mergeable" : v.mergeable === "CONFLICTING" ? "conflicting" : "unknown",
     merge_requested: false,

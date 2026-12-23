@@ -46,12 +46,18 @@ export async function macFacts() {
 // there's nothing to compile or install.
 const LISTENER = `
 ObjC.import("AppKit");
+ObjC.import("stdlib");
 ObjC.registerSubclass({ name: "PrtlSleep", methods: {
   "sleep:": { types: ["void", ["id"]], implementation: () => console.log("sleep") },
-  "wake:": { types: ["void", ["id"]], implementation: () => console.log("wake") } } });
+  "wake:": { types: ["void", ["id"]], implementation: () => console.log("wake") },
+  "gone:": { types: ["void", ["id"]], implementation: () => $.exit(0) } } });
 const o = $.PrtlSleep.alloc.init, c = $.NSWorkspace.sharedWorkspace.notificationCenter;
 c.addObserverSelectorNameObject(o, "sleep:", $.NSWorkspaceWillSleepNotification, $());
 c.addObserverSelectorNameObject(o, "wake:", $.NSWorkspaceDidWakeNotification, $());
+// Its input ends when the agent does, however that ends: then this ends too.
+const input = $.NSFileHandle.fileHandleWithStandardInput;
+$.NSNotificationCenter.defaultCenter.addObserverSelectorNameObject(o, "gone:", $.NSFileHandleReadToEndOfFileCompletionNotification, input);
+input.readToEndOfFileInBackgroundAndNotify;
 console.log("ready");
 $.NSRunLoop.currentRunLoop.run;
 `;
@@ -62,7 +68,7 @@ export function watchSleep({ onSleep, onWake, log = () => {}, command = ["/usr/b
   let child = null;
   const start = () => {
     if (stopped) return;
-    child = spawn(command[0], command[1], { stdio: ["ignore", "pipe", "pipe"] });
+    child = spawn(command[0], command[1], { stdio: ["pipe", "pipe", "pipe"] });
     const line = (l) => {
       if (l.trim() === "sleep") onSleep();
       else if (l.trim() === "wake") onWake();

@@ -4,7 +4,7 @@
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 
-export const PR_FIELDS = "number,title,url,state,isDraft,baseRefName,headRefName,statusCheckRollup,mergeable,additions,deletions,changedFiles";
+export const PR_FIELDS = "number,title,url,state,isDraft,baseRefName,headRefName,headRefOid,statusCheckRollup,mergeable,additions,deletions,changedFiles";
 
 /** The first of these folders that's still there: the chat's worktree, else the project's own. */
 export const firstFolder = (folders) => (Array.isArray(folders) ? folders : []).find((f) => typeof f === "string" && f && existsSync(f)) ?? null;
