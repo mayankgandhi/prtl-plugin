@@ -22,6 +22,7 @@ import { homedir, hostname } from "node:os";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
+import { OLDEST_NODE, PLIST, job, whyNot } from "./launchd.mjs";
 import { ANSWERS, outbox, runChat, sessionChat } from "./outbox.mjs";
 import { ownFile } from "./own.mjs";
 import { MAX_MESSAGE_CHARS, lastSaid, newWords, patchTable, safeId } from "./said.mjs";
@@ -43,7 +44,7 @@ const MAX_HOOK_WAIT_S = 570; // Elicitation and Prtl requests; Claude Code gives
 const LONG_WAIT_S = 86400 - 60;
 const AT_MAC_IDLE_S = 120; // touched more recently than this: you're at the Mac, so the phone isn't buzzed yet
 // Kept here, not read from plugin.json: the launchd copy of this file runs alone (plugin/test checks they match).
-const PLUGIN_VERSION = "0.8.0";
+const PLUGIN_VERSION = "0.9.0";
 const CONTRACT = 2;
 const CLIENT_HEADER = `plugin/${PLUGIN_VERSION} contract/${CONTRACT}`;
 
@@ -2579,13 +2580,15 @@ function sayPaired(...args) {
 
 function agentRunning() {
   if (process.env.PRTL_AGENT_RUNNING !== undefined) return process.env.PRTL_AGENT_RUNNING === "1";
-  try {
-    const out = execFileSync("/bin/launchctl", ["print", `gui/${process.getuid()}/live.chance.prtl.agent`], { encoding: "utf8", timeout: 2000, stdio: ["ignore", "pipe", "ignore"] });
-    return /state = running/.test(out);
-  } catch {
-    return false;
-  }
+  return !!job()?.running;
 }
+/** Why it doesn't run, and what helps. */
+const AGENT_WHY = {
+  off: ["prtl", "The Prtl agent is off, so nothing you send from your phone arrives here. To turn it on: prtl agent on"],
+  gone: ["warn", "The Prtl agent can't start: the Node it uses is gone, as an upgrade can do. Start a new Claude Code session, or run prtl agent on"],
+  node: ["warn", `The Prtl agent can't start: the Node it uses doesn't run, or is older than ${OLDEST_NODE}. Install a newer one, then run prtl agent on`],
+  stopped: ["warn", `The Prtl agent has stopped. Run prtl agent on. If it stops again, ${join(CONFIG_DIR, "agent.out.log")} says why`],
+};
 
 async function printStatus(cfg, { json }) {
   let m;
@@ -2596,6 +2599,7 @@ async function printStatus(cfg, { json }) {
   }
   if (!m?.machine) throw new Told(UNREACHABLE); // something answered, but it isn't Prtl
   const running = agentRunning();
+  const why = !running && OWNS_LAUNCHD ? whyNot() : null;
   const read = (path, field) => http(cfg, "GET", path, undefined, { timeoutMs: 2500 }).then((r) => (Array.isArray(r?.[field]) ? r[field] : null), () => null);
   const [meta, projects, open] = await Promise.all([
     serverMeta(cfg, { fresh: true }),
@@ -2611,7 +2615,7 @@ async function printStatus(cfg, { json }) {
           contract: meta.contract,
           machine: m.machine,
           ...(m.account !== undefined ? { account: m.account } : {}),
-          agent: { running, projects: Array.isArray(projects) ? projects.length : null },
+          agent: { running, ...(why ? { why_not: why } : {}), projects: Array.isArray(projects) ? projects.length : null },
           paused: !!m.paused,
           muted: !!m.muted,
           features: meta.features,
@@ -2638,6 +2642,7 @@ async function printStatus(cfg, { json }) {
   if (m.paused) warnings.push(["warn", `${m.machine} is paused in Prtl: asks are refused until you resume it in Agents`]);
   else if (m.muted) warnings.push(["prtl", `${m.machine} is muted in Prtl: pages arrive without a notification`]);
   if (meta.contract < CONTRACT) warnings.push(["warn", "This server is older than this plugin: pages are sent simpler until it's updated"]);
+  if (why) warnings.push(AGENT_WHY[why]);
   const { statusLines } = await import("./terminal.mjs");
   const facts = {
     waiting: waiting ?? null,
@@ -3079,7 +3084,7 @@ async function main(argv) {
     if (RUN) noteShared(true);
     if (event === "SessionStart") {
       removeAutoAway();
-      if (OWNS_LAUNCHD) await import("./agent.mjs").then((a) => a.updateCopy()).catch((e) => log("agent copy", e.message));
+      if (OWNS_LAUNCHD) await import("./agent.mjs").then((a) => a.lookAfterAgent()).catch((e) => log("agent copy", e.message));
     }
     try {
       await HOOKS[event](cfg, input);
@@ -3127,7 +3132,7 @@ async function unpair(cfg) {
     }
   }
   // Its Prtl agent can't connect once the token is gone, so it stops too (only this config's own launchd job).
-  if (OWNS_LAUNCHD && agentRunning()) await (await import("./agent.mjs")).cli("agent", ["off"]).catch(() => {});
+  if (OWNS_LAUNCHD && existsSync(PLIST)) await (await import("./agent.mjs")).cli("agent", ["off"]).catch(() => {});
   rmSync(CONFIG, { force: true });
   rmSync(STATE, { force: true });
   BOX.clear(); // what hadn't gone out yet

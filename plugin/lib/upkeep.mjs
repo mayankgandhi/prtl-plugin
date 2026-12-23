@@ -13,6 +13,7 @@ import { createHash } from "node:crypto";
 import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { nodeToKeep } from "./launchd.mjs";
 import { claudeDir } from "./said.mjs";
 import { fingerprint } from "./team.mjs";
 
@@ -73,7 +74,7 @@ export function whole(dir, names, { claude = claudeDir() } = {}) {
   if (!version || !older(version, "0.8.0")) return false;
   const from = listed(claude).filter((p) => p.version === version && typeof p.installPath === "string").map((p) => join(p.installPath, "lib")).find((d) => versionOf(d) === version);
   if (from) return names.every((n) => !existsSync(join(from, n)) || same(join(from, n), join(dir, n)));
-  return spawnSync(process.execPath, ["--input-type=module", "-e", `await import(${JSON.stringify(pathToFileURL(join(dir, "agent.mjs")).href)}); process.exit(0)`], { stdio: "ignore", timeout: 10_000 }).status === 0;
+  return spawnSync(nodeToKeep(), ["--input-type=module", "-e", `await import(${JSON.stringify(pathToFileURL(join(dir, "agent.mjs")).href)}); process.exit(0)`], { stdio: "ignore", timeout: 10_000 }).status === 0;
 }
 
 /** Whether these files may go over the ones in `dir`. `asked`: you ran `prtl agent on`, so not knowing isn't a no. */

@@ -10,7 +10,7 @@
 // turn ends, the Stop hook leaves a note saying that some may be waiting. The note is no proof, and holds no words: they
 // come from Prtl itself, over TLS, with the sign-in this Mac had when the session began, and Prtl gives them once
 // (server/src/own-words.ts). Anything else stays with the hook, which gives it with today's label. No settings changed.
-import { lineFor, paint } from "../lib/line.mjs";
+import { LINK_FRESH_MS, lineFor, paint, programIn } from "../lib/line.mjs";
 import { ownFile, prtlAt, promptOf, takesYours, whoOf } from "../lib/own.mjs";
 
 const LOOK_MS = 2000;
@@ -45,7 +45,16 @@ async function text($, path) {
   }
 }
 
-async function gather($, dir) {
+/** Without a fresh mark from the agent: did you turn it off, or is the Node gone that launchd starts it with? */
+async function agentTrouble($, link, now) {
+  if ((link && now - link.at < LINK_FRESH_MS) || (await $.env.get("PRTL_CONFIG_DIR"))) return null;
+  const agents = `${await $.env.get("HOME")}/Library/LaunchAgents`;
+  if (!(await names($, agents)).includes("live.chance.prtl.agent.plist")) return "off";
+  const node = programIn(await text($, `${agents}/live.chance.prtl.agent.plist`));
+  return node && !(await names($, node.slice(0, node.lastIndexOf("/")))).includes("node") ? "gone" : null;
+}
+
+async function gather($, dir, now) {
   const id = await $.session.id();
   const session = await json($, `${dir}/sessions/${id}.json`);
   const chat = session?.chat;
@@ -61,6 +70,7 @@ async function gather($, dir) {
   ]);
   return {
     paired: !!config?.token,
+    agent: await agentTrouble($, link, now),
     session,
     link,
     chat: record,
@@ -226,7 +236,7 @@ async function look($) {
     looked = now;
     await give($).catch(() => {});
     const dir = await folder($);
-    const next = paint(lineFor({ ...(await gather($, dir)), woke }, now));
+    const next = paint(lineFor({ ...(await gather($, dir, now)), woke }, now));
     if (next === line) return;
     line = next;
     $.ui.invalidate("ui.render");

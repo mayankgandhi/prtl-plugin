@@ -40,6 +40,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { looseRoot } from "./legacy-install.mjs";
 import { OURS, filesLeft, removeCopy, restoreCopy, unsaved } from "./copies.mjs";
 import { driverSource, dropOffer, endPreviews, livePreviews, openPreview, reapPreviews } from "./live.mjs";
+import { LABEL, PLIST, forgetReload, heal, healPlist, job, load, nodeToKeep, plistFor, startHeal, unload, whyNot, writePlist } from "./launchd.mjs";
 import { keepLink } from "./link.mjs";
 import { outbox, runChat, sessionChat } from "./outbox.mjs";
 import { safeName, withFiles } from "./own.mjs";
@@ -58,8 +59,6 @@ const RUNS_MAP = join(CONFIG_DIR, "runs.json");
 /** Conversations that began with /clear inside a request (prtl.mjs noteCleared): session id → the request */
 const CLEARED = join(CONFIG_DIR, "cleared.json");
 const LOG = join(CONFIG_DIR, "agent.log");
-const LABEL = "live.chance.prtl.agent";
-const PLIST = join(homedir(), "Library", "LaunchAgents", `${LABEL}.plist`);
 const COPY = join(CONFIG_DIR, "agent.mjs");
 /** 3: runs chats with no project (cmd.loose), which the server asks for before it sends one. 4: live previews, moving chats. 5: the full list of sessions. 8: takes waiting messages back out of a session's inbox. 9: a command that comes again gets the result it had; answers held for the next turn. 10: names what Claude said last before it gives your words. */
 const VERSION = "10";
@@ -408,7 +407,7 @@ function leadFlags(options) {
     "--permission-mode", "default",
     "--tools", "Read,Grep,Glob,AskUserQuestion",
     "--allowedTools", "Read,Grep,Glob,mcp__prtl",
-    "--strict-mcp-config", "--mcp-config", JSON.stringify({ mcpServers: { prtl: { command: process.execPath, args: [join(lib, "prtl.mjs"), "mcp"], ...env } } }),
+    "--strict-mcp-config", "--mcp-config", JSON.stringify({ mcpServers: { prtl: { command: nodeToKeep(), args: [join(lib, "prtl.mjs"), "mcp"], ...env } } }),
   ];
 }
 const flagsFor = (cmd, options) => (cmd.kind === "lead" ? leadFlags(options) : optionFlags(options));
@@ -1873,7 +1872,7 @@ const needAwake = () => livePreviews() > 0 || Object.values(state.runs).some((r)
 /** The files launchd's copy is made of. A new Claude Code session refreshes them when the plugin was updated. */
 // prtl.mjs and inbox.mjs: the coordinator's session runs Prtl's MCP server from here.
 // Copied in this order: what older copies don't have comes before the files that need it.
-const COPIED = ["outbox.mjs", "said.mjs", "upkeep.mjs", "link.mjs", "status.mjs", "copies.mjs", "pull-request.mjs", "agent.mjs", "prtl.mjs", "inbox.mjs", "own.mjs", "legacy-install.mjs", "live.mjs", "sessions.mjs", "team.mjs", "project-icons.mjs"];
+const COPIED = ["line.mjs", "launchd.mjs", "outbox.mjs", "said.mjs", "upkeep.mjs", "link.mjs", "status.mjs", "copies.mjs", "pull-request.mjs", "agent.mjs", "prtl.mjs", "inbox.mjs", "own.mjs", "legacy-install.mjs", "live.mjs", "sessions.mjs", "team.mjs", "project-icons.mjs"];
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ownFiles = () => COPIED.map((f) => join(HERE, f));
 
@@ -1882,6 +1881,8 @@ async function runAgent() {
   if (!cfg) throw new Error("This Mac isn't paired with Prtl. Run: prtl pair");
   log(`agent starting · ${cfg.machine} · ${cfg.url}`);
   reapPreviews().then((n) => n && log(`ended ${n} left over from a preview`), () => {});
+  // An older plugin's `prtl agent on` names one version's Node. The next session has launchd read it (launchd.mjs).
+  if (resolve(HERE) === resolve(CONFIG_DIR) && resolve(CONFIG_DIR) === join(homedir(), ".config", "prtl") && healPlist(CONFIG_DIR)) log("the plist names a Node that stays now");
   const lookAtFiles = keeper({ names: COPIED, driver: driverSource(), log });
   // Older files are put back also while it's busy. For newer ones launchd starts it again at once. (Sessions of any
   // version look for these words in agent.mjs: without them they'd restart it themselves, in the middle of something.)
@@ -1933,7 +1934,7 @@ async function runAgent() {
   setInterval(() => reportRepos(cfg), 15 * 60_000);
   // The mark the line under the prompt goes by (status.mjs): old within half a minute, so it's never taken for granted.
   let since = Date.now();
-  const mark = (extra) => noteLink(CONFIG_DIR, { pid: process.pid, connected, since, ...extra });
+  const mark = (extra) => noteLink(CONFIG_DIR, { pid: process.pid, connected, since, busy: busy(), ...extra });
   setInterval(() => mark(), LINK_MARK_MS);
   setInterval(() => !sleeping && sendWaiting(cfg), 2000);
   setInterval(() => BOX.tidy(), 10 * 60_000);
@@ -1974,8 +1975,10 @@ async function runAgent() {
       } catch {
         return;
       }
-      if (m.type === "cmd") handle(cfg, m.cmd);
-      else if (m.type === "live" && m.run_id && m.url) {
+      if (m.type === "cmd") {
+        handle(cfg, m.cmd);
+        mark(); // busy from now on: nothing loads the agent again in the middle of it
+      } else if (m.type === "live" && m.run_id && m.url) {
         openPreview(m, { log, project: state.runs[m.run_id]?.project?.slug ?? "" }).catch((e) => log("live", e.message));
         keepAwake(true);
       } else if (m.type === "wake" && m.mac) wakeMac(m).then((n) => log("wake sent", m.mac, n), (e) => log("wake", e.message));
@@ -2003,15 +2006,16 @@ const LINK_TIMES = process.env.PRTL_LINK_TIMES ? JSON.parse(process.env.PRTL_LIN
 
 // ───────────────────────────── launchd ─────────────────────────────
 
-function nodePath() {
-  return process.execPath;
-}
-
 /**
- * Called by the plugin's SessionStart hook: brings launchd's copy up to date when the plugin was updated. The running
- * agent notices and restarts itself when it's idle; one from before it could is restarted here.
+ * Called by the plugin's SessionStart hook: brings launchd's copy up to date when the plugin was updated, and its plist
+ * when the Node in it is gone or won't stay (launchd.mjs). The running agent notices a new copy and restarts itself when
+ * it's idle; one from before it could is restarted here.
  */
-export function updateCopy() {
+export function lookAfterAgent() {
+  updateCopy();
+  startHeal(CONFIG_DIR);
+}
+function updateCopy() {
   if (!existsSync(PLIST) || !existsSync(COPY)) return false;
   if (fingerprint(ownFiles()) === fingerprint(COPIED.map((f) => join(CONFIG_DIR, f)))) return false;
   const restartsItself = readFileSync(COPY, "utf8").includes("the plugin was updated: restarting");
@@ -2046,59 +2050,26 @@ async function agentOn() {
       return "";
     }
   })();
-  const path = [...new Set([dirname(nodePath()), claude ? dirname(claude) : null, ...(process.env.PATH ?? "").split(":"), "/usr/local/bin", "/opt/homebrew/bin", "/usr/bin", "/bin"].filter(Boolean))].join(":");
-  const esc = (s) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;");
+  const node = nodeToKeep();
+  const path = [...new Set([dirname(node), claude ? dirname(claude) : null, ...(process.env.PATH ?? "").split(":"), "/usr/local/bin", "/opt/homebrew/bin", "/usr/bin", "/bin"].filter(Boolean))].join(":");
   // launchd starts it with nothing of yours: where your Claude Code keeps its things has to go along.
   const env = { PATH: path, HOME: homedir(), ...(process.env.CLAUDE_CONFIG_DIR ? { CLAUDE_CONFIG_DIR: resolve(process.env.CLAUDE_CONFIG_DIR) } : {}) };
-  const plist = `<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict>
-  <key>Label</key><string>${LABEL}</string>
-  <key>ProgramArguments</key><array><string>${esc(nodePath())}</string><string>${esc(COPY)}</string><string>run</string></array>
-  <key>EnvironmentVariables</key><dict>${Object.entries(env).map(([k, v]) => `<key>${k}</key><string>${esc(v)}</string>`).join("")}</dict>
-  <key>RunAtLoad</key><true/>
-  <key>KeepAlive</key><true/>
-  <key>ThrottleInterval</key><integer>10</integer>
-  <key>StandardOutPath</key><string>${esc(join(CONFIG_DIR, "agent.out.log"))}</string>
-  <key>StandardErrorPath</key><string>${esc(join(CONFIG_DIR, "agent.out.log"))}</string>
-</dict></plist>
-`;
-  mkdirSync(dirname(PLIST), { recursive: true });
-  writeFileSync(PLIST, plist);
-  const uid = process.getuid();
-  try {
-    execFileSync("launchctl", ["bootout", `gui/${uid}/${LABEL}`], { stdio: "ignore" });
-  } catch {}
-  // bootout returns before the old one is gone; bootstrap fails ("5: Input/output error") until it is.
-  for (let i = 0; ; i++) {
-    try {
-      execFileSync("launchctl", ["bootstrap", `gui/${uid}`, PLIST], { stdio: "pipe" });
-      break;
-    } catch (e) {
-      if (i >= 10) throw new Error(`launchctl couldn't load ${PLIST}: ${String(e.stderr ?? e.message).trim()}`);
-      await sleep(400);
-    }
-  }
+  writePlist(plistFor({ args: [node, COPY, "run"], env, log: join(CONFIG_DIR, "agent.out.log") }));
+  unload();
+  await load();
+  forgetReload(CONFIG_DIR);
   console.log(`The Prtl agent is running and starts at login (launchd: ${LABEL}). Log: ${LOG}`);
   console.log("The first request in a folder under ~/Desktop, ~/Documents or ~/Downloads makes macOS ask whether node may access it: allow it once.");
 }
 
 function agentOff() {
-  try {
-    execFileSync("launchctl", ["bootout", `gui/${process.getuid()}/${LABEL}`], { stdio: "ignore" });
-  } catch {}
-  rmSync(PLIST, { force: true });
+  rmSync(PLIST, { force: true }); // first, so that nothing loads it again
+  forgetReload(CONFIG_DIR);
+  unload();
   console.log("The Prtl agent is off: requests from Prtl wait until it's back on (prtl agent on).");
 }
 
-function agentRunning() {
-  try {
-    const out = execFileSync("launchctl", ["print", `gui/${process.getuid()}/${LABEL}`], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
-    return /state = running/.test(out);
-  } catch {
-    return false;
-  }
-}
+const agentRunning = () => !!job()?.running;
 
 // ───────────────────────────── CLI ─────────────────────────────
 
@@ -2108,10 +2079,11 @@ export async function cli(cmd, args) {
     if (sub === "run") return runAgent();
     if (sub === "on") return agentOn();
     if (sub === "off") return agentOff();
+    if (sub === "heal") return heal(CONFIG_DIR, { log });
     if (sub === "refresh-copy") return void refreshCopy(true);
     const cfg = loadConfig();
     const projects = cfg ? await http(cfg, "GET", "/v1/agent/projects").catch((e) => ({ error: e.message })) : null;
-    console.log(JSON.stringify({ running: agentRunning(), launchd: existsSync(PLIST), log: LOG, projects: projects?.projects ?? projects }, null, 2));
+    console.log(JSON.stringify({ running: agentRunning(), why_not: whyNot() ?? undefined, launchd: existsSync(PLIST), log: LOG, projects: projects?.projects ?? projects }, null, 2));
     return;
   }
   if (cmd === "project") {

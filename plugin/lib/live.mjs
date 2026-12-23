@@ -29,6 +29,22 @@ const inside = (root, path) => {
   return r === "" || (!r.startsWith("..") && !isAbsolute(r));
 };
 
+/**
+ * What the owner is told stopped: "npm run dev". A command can hold a key anywhere, so only two shapes have a name: a
+ * package's script, without what's passed to it, and a program with nothing else said. Any other goes without one.
+ */
+export function commandName(command) {
+  const all = String(command ?? "").trim();
+  if (/["'`$\\|;\n]/.test(all)) return null;
+  const last = all.split("&&").at(-1).trim();
+  const script = last.match(/^(?:[A-Za-z_]\w*=\S+\s+)*((?:npm|pnpm|yarn|bun)(?:\s+run)?\s+[A-Za-z][\w:.-]{0,39})(?=\s|$)/);
+  if (script) return script[1].replace(/\s+/g, " ");
+  return /^(?:\.\/)?[A-Za-z][\w.-]{0,23}$/.test(last) ? last : null;
+}
+
+/** An error that says what it was, for a phone that words it itself: {t:"state", state:"error", command, reason}. */
+const because = (reason, message, command) => Object.assign(new Error(message), { reason, command: commandName(command) });
+
 /** Checks what Claude passed to offer_live. Returns the offer to keep on this Mac; throws words for Claude. */
 export function checkOffer(args, worktree) {
   const str = (v) => (typeof v === "string" ? v.trim() : "");
@@ -147,6 +163,37 @@ function group(cmd, args, opts = {}) {
   };
 }
 
+/**
+ * An owner's command in a shell of its own. Around it is one that says how it ended and stays until told to go, and then
+ * until the rest of its group has: so what the command left running is still ours to end, and is known by that shell in
+ * pids.json until it's gone.
+ */
+const AROUND = `trap bye=1 TERM
+/bin/zsh -lc "$1" 3>&-
+code=$?
+trap "" PIPE
+print -u3 $code
+exec 3>&-
+while [[ -z $bye ]]; do sleep 3600; done
+while pgrep -qg $$; do sleep 0.1; done`;
+function shell(command, opts) {
+  const proc = group("/bin/zsh", ["-c", AROUND, "prtl", command], { ...opts, stdio: ["ignore", "pipe", "pipe", "pipe"] });
+  /** The command's exit code; null: it was stopped, or couldn't start. */
+  proc.done = new Promise((r) => {
+    proc.child.stdio[3]?.once("data", (code) => r(Number(code)));
+    for (const over of ["exit", "error"]) proc.child.once(over, () => r(null));
+  });
+  proc.done.then(() => (proc.over = true));
+  return proc;
+}
+
+/** Ends what was started, and waits until all of it has: its port is free again. */
+async function stopped(proc) {
+  if (!proc.child.pid) return; // it never started
+  proc.kill();
+  if (proc.child.exitCode === null && proc.child.signalCode === null) await Promise.race([new Promise((r) => proc.child.once("exit", r)), sleep(4000)]);
+}
+
 const answers = async (url, ms = 1500) => {
   try {
     await fetch(url, { signal: AbortSignal.timeout(ms), redirect: "manual" });
@@ -232,20 +279,27 @@ function describeAt(x, y) {
   };
 }
 
-async function webDriver(offer, { size, onFrame, send, state, log }) {
+async function webDriver(offer, { size, onFrame, send, state, log, signal }) {
   const bin = findChrome();
   if (!bin) throw new Error("There's no Chrome on this Mac to show it with: install Google Chrome");
   let server = null;
   if (!(await answers(offer.url))) {
     if (!offer.command) throw new Error(`Nothing answers at ${offer.url}, and Claude didn't say how to start it. Ask it to offer it again with the command.`);
     state("starting", "Starting the app");
-    server = group("/bin/zsh", ["-lc", offer.command], { cwd: offer.cwd, env: { ...process.env, BROWSER: "none" } });
+    server = shell(offer.command, { cwd: offer.cwd, env: { ...process.env, BROWSER: "none" } });
     const until = Date.now() + 120_000;
     while (!(await answers(offer.url, 2500))) {
-      if (server.child.exitCode !== null) throw new Error(`It stopped while starting: ${server.tail().trim().split("\n").slice(-2).join(" ").slice(0, 300)}`);
+      if (signal.aborted) {
+        await stopped(server);
+        signal.throwIfAborted();
+      }
+      if (server.over) {
+        await stopped(server); // what it left running
+        throw because("stopped", `It stopped while starting: ${server.tail().trim().split("\n").slice(-2).join(" ").slice(0, 300)}`, offer.command);
+      }
       if (Date.now() > until) {
-        server.kill();
-        throw new Error(`It didn't answer at ${offer.url} within 2 minutes`);
+        await stopped(server);
+        throw because("no_answer", `It didn't answer at ${offer.url} within 2 minutes`, offer.command);
       }
       await sleep(400);
     }
@@ -267,8 +321,7 @@ async function webDriver(offer, { size, onFrame, send, state, log }) {
     try {
       chrome.kill();
     } catch {}
-    server?.kill();
-    await Promise.race([gone, sleep(3000)]);
+    await Promise.all([server && stopped(server), Promise.race([gone, sleep(3000)])]);
     if (temp) rmSync(temp, { recursive: true, force: true });
     else rmSync(join(profile, "SingletonLock"), { force: true });
   };
@@ -377,6 +430,29 @@ const here = dirname(fileURLToPath(import.meta.url));
 /** The driver's project: beside the plugin, or beside the copy launchd runs. */
 export const driverSource = () => [join(here, "..", "live", "ios-driver"), join(here, "ios-driver")].find((d) => existsSync(join(d, "Driver.xcodeproj")));
 
+/** What it settles to, or at once that the preview was closed. */
+function unless(signal, promise) {
+  return new Promise((res, rej) => {
+    const closed = () => rej(signal.reason);
+    if (signal.aborted) closed();
+    signal.addEventListener("abort", closed, { once: true });
+    promise.then(res, rej).finally(() => signal.removeEventListener("abort", closed));
+  });
+}
+
+/** Runs a setup command to its end. What it leaves running (Metro, a local API) is for the app, until `stopped`. */
+async function setUp(command, cwd, signal) {
+  const proc = shell(command, { cwd });
+  try {
+    const code = await unless(signal, Promise.race([proc.done, sleep(120_000).then(() => null)]));
+    if (code !== 0) throw new Error(proc.tail().trim().split("\n").filter(Boolean).slice(-3).join(" ").slice(0, 400) || "The setup command didn't finish");
+    return proc;
+  } catch (e) {
+    await stopped(proc);
+    throw e;
+  }
+}
+
 async function findSimulator(wanted) {
   const { devices } = JSON.parse(await run("xcrun", ["simctl", "list", "devices", "available", "-j"]));
   const all = Object.values(devices).flat();
@@ -414,23 +490,33 @@ export async function buildDriver(udid, say = () => {}) {
   return building;
 }
 
-async function iosDriver(offer, { onFrame, send, state }) {
-  if (offer.setup) {
-    state("starting", "Getting the simulator ready");
-    await run("/bin/zsh", ["-lc", offer.setup], { cwd: offer.cwd });
+/** Opens the app after its setup. What that left running goes when the app is closed, or at once when it can't open. */
+async function iosDriver(offer, io) {
+  if (!offer.setup) return iosApp(offer, io);
+  io.state("starting", "Getting the simulator ready");
+  const left = await setUp(offer.setup, offer.cwd, io.signal);
+  try {
+    const app = await iosApp(offer, io);
+    return { ...app, close: () => app.close().finally(() => stopped(left)) };
+  } catch (e) {
+    await stopped(left);
+    throw e;
   }
+}
+
+async function iosApp(offer, { onFrame, send, state, signal }) {
   const sim = await findSimulator(offer.simulator);
   if (!sim) throw new Error(`There's no simulator named ${offer.simulator} on this Mac`);
   if (sim.state !== "Booted") {
     state("starting", `Starting ${sim.name}`);
-    await run("xcrun", ["simctl", "bootstatus", sim.udid, "-b"], { timeout: 180_000 });
+    await run("xcrun", ["simctl", "bootstatus", sim.udid, "-b"], { timeout: 180_000, signal });
   }
   if (offer.app_path) {
     if (!existsSync(offer.app_path)) throw new Error("The built app is gone. Ask Claude to build it again");
     state("starting", "Installing the app");
-    await run("xcrun", ["simctl", "install", sim.udid, offer.app_path]);
+    await run("xcrun", ["simctl", "install", sim.udid, offer.app_path], { signal });
   }
-  const testrun = await buildDriver(sim.udid, (text) => state("starting", text));
+  const testrun = await unless(signal, buildDriver(sim.udid, (text) => state("starting", text))); // the driver itself is for next time too
   state("starting", "Opening the app");
   const key = randomBytes(16).toString("hex");
   let socket = null;
@@ -487,12 +573,12 @@ async function iosDriver(offer, { onFrame, send, state }) {
   const close = async () => {
     write({ t: "quit" });
     await Promise.race([gone, sleep(2500)]);
-    test.kill();
+    await stopped(test);
     server.close();
     socket?.destroy();
   };
   try {
-    await opened;
+    await unless(signal, opened);
   } catch (e) {
     await close();
     throw e;
@@ -514,7 +600,11 @@ export function packFrame(seq, w, h, jpeg) {
   return Buffer.concat([head, jpeg]);
 }
 
-const open = new Map(); // run id → preview
+/** How often it says it's still there. */
+const ALIVE_MS = 2000;
+/** The time in epoch ms, by a clock that setting this Mac's doesn't move. */
+const steady = () => Math.round(performance.timeOrigin + performance.now());
+const open = new Map(); // run id → preview, until what it started is gone
 export const livePreviews = () => open.size;
 const DRIVERS = { web: webDriver, ios: iosDriver };
 
@@ -523,11 +613,13 @@ const DRIVERS = { web: webDriver, ios: iosDriver };
  * and one that waits is replaced by the next.
  */
 export async function openPreview({ run_id, url }, { log = () => {}, drivers = DRIVERS, project = "" } = {}) {
-  await open.get(run_id)?.end("It was opened again");
+  while (open.has(run_id)) await open.get(run_id).end("It was opened again");
   const ws = new WebSocket(url);
   ws.binaryType = "arraybuffer";
   let driver = null;
-  let ended = false;
+  let opening = null;
+  let ended = null;
+  const closed = new AbortController();
   let seq = 0;
   let inFlight = 0;
   let waiting = null;
@@ -537,7 +629,7 @@ export async function openPreview({ run_id, url }, { log = () => {}, drivers = D
   const firstSize = new Promise((r) => (sized = r));
   const raw = (data) => ws.readyState === WebSocket.OPEN && ws.send(data);
   const send = (m) => raw(JSON.stringify(m));
-  const state = (s, text) => send({ t: "state", state: s, text });
+  const state = (s, text, more) => send({ t: "state", state: s, text, ...more });
   const flush = () => {
     if (!waiting || inFlight >= 2) return;
     const f = waiting;
@@ -552,20 +644,26 @@ export async function openPreview({ run_id, url }, { log = () => {}, drivers = D
     waiting = { jpeg, w, h, taken };
     flush();
   };
-  const end = async (text, failed = false) => {
-    if (ended) return;
-    ended = true;
-    if (open.get(run_id) === preview) open.delete(run_id);
-    state(failed ? "error" : "ended", text);
+  const end = (...how) => (ended ??= finishUp(...how));
+  const finishUp = async (text, failed = false, why = {}) => {
+    state(failed ? "error" : "ended", text, why);
     log("live ended", run_id, text);
     clearInterval(beat);
-    await driver?.close().catch((e) => log("live close", e.message));
+    clearInterval(sign);
+    // Still starting: that stops, and what it had come to is closed.
+    closed.abort(new Error("Closed"));
+    const made = driver ?? (await opening?.catch(() => null));
+    await made?.close().catch((e) => log("live close", e.message));
+    open.delete(run_id);
     setTimeout(() => ws.close(), 200);
   };
   const preview = { end };
   open.set(run_id, preview);
   const beat = setInterval(() => raw("ping"), 25_000);
   beat.unref?.();
+  // A sign of life: a still screen sends no pictures, and a phone can't tell that from a Mac that's gone.
+  const sign = setInterval(() => send({ t: "alive", at: steady() }), ALIVE_MS);
+  sign.unref?.();
   // One thing at a time, in the order the finger did them.
   let queue = Promise.resolve();
   ws.onmessage = (ev) => {
@@ -603,14 +701,17 @@ export async function openPreview({ run_id, url }, { log = () => {}, drivers = D
     const offer = readOffer(run_id);
     if (!offer) throw new Error("This Mac doesn't know how to open it any more. Ask Claude to offer it again");
     await Promise.race([firstSize, sleep(5000)]);
-    driver = await drivers[offer.kind]({ ...offer, project }, { size, onFrame, send, state, log });
-    if (ended) return void (await driver.close());
+    if (ended) return;
+    opening = drivers[offer.kind]({ ...offer, project }, { size, onFrame, send, state, log, signal: closed.signal });
+    driver = await opening;
+    if (ended) return;
     state("live", "Live");
     log("live", run_id, offer.kind);
     driver.gone.then(() => end("The app stopped on the Mac", true));
   } catch (e) {
+    if (ended) return;
     log("live failed", run_id, e.message);
-    await end(String(e.message ?? e).slice(0, 400), true);
+    await end(String(e.message ?? e).slice(0, 400), true, e.reason ? { reason: e.reason, ...(e.command ? { command: e.command } : {}) } : {});
   }
 }
 
