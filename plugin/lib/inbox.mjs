@@ -18,27 +18,63 @@ const configDir = () => process.env.PRTL_CONFIG_DIR ?? join(homedir(), ".config"
 /** What Claude Code shows of a hook's words (its own limit is 10 000 characters). */
 const MAX_WORDS = 9500;
 
-/**
- * Takes the waiting messages for a session, oldest first, as many as Claude is shown at once (the rest at the next step):
- * {text, seqs, from, answers?} or null. from: "lead" when they're all the project's coordinator's. answers: what the
- * owner answered to Claude's questions, in Prtl's words.
- */
-export function takeInbox(sessionId, cwd, dir = configDir()) {
-  if (typeof sessionId !== "string" || !/^[A-Za-z0-9_-]{1,100}$/.test(sessionId)) return null;
-  const inbox = join(dir, "inbox");
-  const box = join(inbox, sessionId);
-  if (!existsSync(box)) return null;
-  let names = [];
+const safeSession = (id) => typeof id === "string" && /^[A-Za-z0-9_-]{1,100}$/.test(id);
+const read = (file) => {
   try {
-    names = readdirSync(box).filter((n) => /^\d+\.json$/.test(n));
+    const v = JSON.parse(readFileSync(file, "utf8"));
+    return v && typeof v === "object" && !Array.isArray(v) ? v : null;
   } catch {
     return null;
   }
-  names.sort((a, b) => Number.parseInt(a, 10) - Number.parseInt(b, 10));
+};
+const boxed = (box) => {
+  try {
+    return readdirSync(box)
+      .filter((n) => /^\d+\.json$/.test(n))
+      .sort((a, b) => Number.parseInt(a, 10) - Number.parseInt(b, 10));
+  } catch {
+    return [];
+  }
+};
+/** What waits for a session, oldest first: [{file, words}]. Nothing is taken. */
+export function waiting(sessionId, dir = configDir()) {
+  if (!safeSession(sessionId)) return [];
+  const box = join(dir, "inbox", sessionId);
+  return boxed(box).flatMap((n) => {
+    const words = read(join(box, n));
+    return words ? [{ file: join(box, n), words }] : [];
+  });
+}
+
+/**
+ * At a step Claude gets the owner's messages with a label, which it can't take as their approval. What the mod
+ * (hooks/register.mjs) has now, or gave as their own words, isn't given here as well.
+ */
+export function leaveAtStep(input, dir = configDir()) {
+  let said;
+  return (v) => {
+    if (typeof v.own !== "string") return false;
+    said ??= read(join(dir, "own", `${input.session_id}.said.json`)) ?? {};
+    return Array.isArray(said.ids) && said.ids.includes(v.own) && ["asking", "taken", "entered"].includes(said.state);
+  };
+}
+
+/**
+ * Takes the waiting messages for a session, oldest first, as many as Claude is shown at once (the rest at the next step):
+ * {text, seqs, from, answers?} or null. from: "lead" when they're all the project's coordinator's, "both" when some are.
+ * answers: what the owner answered to Claude's questions, in Prtl's words. `leave`: which stay where they are.
+ */
+export function takeInbox(sessionId, cwd, dir = configDir(), leave = () => false) {
+  if (!safeSession(sessionId)) return null;
+  const inbox = join(dir, "inbox");
+  const box = join(inbox, sessionId);
+  if (!existsSync(box)) return null;
   const entries = [];
   let size = 200; // the headings
-  for (const name of names) {
+  for (const name of boxed(box)) {
     const file = join(box, name);
+    const there = read(file);
+    if (there && leave(there)) continue;
     const mine = `${file}.${process.pid}.taking`;
     try {
       renameSync(file, mine);
@@ -65,8 +101,9 @@ export function takeInbox(sessionId, cwd, dir = configDir()) {
   const seqs = [];
   const lines = [];
   const answers = [];
+  const from = entries.every((e) => e.from === "lead") ? "lead" : entries.some((e) => e.from === "lead" && e.about !== "answer") ? "both" : "owner";
   for (const e of entries) {
-    const text = String(e.text ?? "").trim();
+    const text = `${from !== "both" || e.about === "answer" ? "" : e.from === "lead" ? "(from the project's coordinator, not the owner) " : "(from the owner) "}${String(e.text ?? "").trim()}`.trim();
     if (text) (e.about === "answer" ? answers : lines).push(text);
     const files = (Array.isArray(e.attachments) ? e.attachments : []).filter((a) => typeof a === "string" && a).map((a) => resolve(e.cwd ?? cwd ?? ".", a));
     if (files.length) lines.push(`(attached files: ${files.join(", ")})`);
@@ -77,13 +114,12 @@ export function takeInbox(sessionId, cwd, dir = configDir()) {
     for (const seq of seqs) writeFileSync(join(inbox, "delivered", `${sessionId}-${seq}.json`), JSON.stringify({ session_id: sessionId, event_seq: seq, at: new Date().toISOString() }));
   } catch {}
   if (!lines.length && !answers.length) return null;
-  const from = entries.every((e) => e.from === "lead") ? "lead" : "owner";
   return { text: lines.join("\n"), seqs, from, ...(answers.length ? { answers: answers.join("\n") } : {}) };
 }
 
 /** Taken messages as Claude is told of them: whose words they are, and Prtl's own (the answers) apart from them. */
 export function wordsOf({ text, from = "owner", answers }, doing = "working") {
-  const who = from === "lead" ? `This came through Prtl while you were ${doing}.` : `The owner sent this from Prtl while you were ${doing} (their words):`;
+  const who = from === "both" ? `These came through Prtl while you were ${doing}:` : from === "lead" ? `This came through Prtl while you were ${doing}.` : `The owner sent this from Prtl while you were ${doing} (their words):`;
   const said = [...(text ? [`${who} ${text}`] : []), ...(answers ? [`From Prtl: ${answers}`] : [])].join("\n\n");
   const cut = "… (cut here: too long for one hook)";
   return said.length > MAX_WORDS ? said.slice(0, MAX_WORDS - cut.length) + cut : said;
@@ -97,7 +133,7 @@ function main() {
   try {
     input = JSON.parse(readFileSync(0, "utf8") || "{}");
   } catch {}
-  const got = takeInbox(input.session_id, input.cwd);
+  const got = takeInbox(input.session_id, input.cwd, undefined, leaveAtStep(input));
   if (got) process.stdout.write(JSON.stringify(contextFor(got)));
 }
 

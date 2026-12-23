@@ -32,20 +32,23 @@
 //   prtl agent status                   is it running, which projects are on this Mac
 //   prtl project add [path] [--name N] [--slug S]   make a project for a folder (default: the current folder)
 //   prtl project list                   this Mac's projects
-import { readFileSync, writeFileSync, mkdirSync, existsSync, appendFileSync, statSync, rmSync, copyFileSync, readdirSync, renameSync, mkdtempSync, watch as fsWatch } from "node:fs";
+import { readFileSync, writeFileSync, mkdirSync, existsSync, appendFileSync, statSync, rmSync, readdirSync, realpathSync, renameSync, mkdtempSync, watch as fsWatch } from "node:fs";
 import { execFile, execFileSync } from "node:child_process";
 import { homedir, tmpdir } from "node:os";
 import { basename, join, resolve, dirname } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { looseRoot } from "./legacy-install.mjs";
-import { OURS, removeCopy, restoreCopy, unsaved } from "./copies.mjs";
-import { copyDriver, dropOffer, endPreviews, livePreviews, openPreview, reapPreviews } from "./live.mjs";
+import { OURS, filesLeft, removeCopy, restoreCopy, unsaved } from "./copies.mjs";
+import { driverSource, dropOffer, endPreviews, livePreviews, openPreview, reapPreviews } from "./live.mjs";
 import { keepLink } from "./link.mjs";
-import { outbox, runChat } from "./outbox.mjs";
+import { outbox, runChat, sessionChat } from "./outbox.mjs";
+import { safeName, withFiles } from "./own.mjs";
 import { PR_FIELDS, firstFolder, lookAtPullRequest } from "./pull-request.mjs";
+import { claudeDir, lastSaid, newWords, transcriptOf } from "./said.mjs";
 import { liveSessions, repoOf, watchSessions } from "./sessions.mjs";
 import { noteLink } from "./status.mjs";
 import { adoptCheckpoint, awakeKeeper, checkpointSaved, fingerprint, macFacts, makeCheckpoint, wakeMac, watchSleep } from "./team.mjs";
+import { filesIn, keeper, mayReplace, putFiles } from "./upkeep.mjs";
 
 const CONFIG_DIR = process.env.PRTL_CONFIG_DIR ?? join(homedir(), ".config", "prtl");
 const CONFIG = join(CONFIG_DIR, "config.json");
@@ -58,8 +61,8 @@ const LOG = join(CONFIG_DIR, "agent.log");
 const LABEL = "live.chance.prtl.agent";
 const PLIST = join(homedir(), "Library", "LaunchAgents", `${LABEL}.plist`);
 const COPY = join(CONFIG_DIR, "agent.mjs");
-/** 3: runs chats with no project (cmd.loose), which the server asks for before it sends one. 4: live previews, moving chats. 5: the full list of sessions. */
-const VERSION = "7";
+/** 3: runs chats with no project (cmd.loose), which the server asks for before it sends one. 4: live previews, moving chats. 5: the full list of sessions. 8: takes waiting messages back out of a session's inbox. 9: a command that comes again gets the result it had; answers held for the next turn. 10: names what Claude said last before it gives your words. */
+const VERSION = "10";
 /**
  * Where chats with no project get their folders: ~/Prtl/prtl-<id>. Outside the folders macOS guards, and one folder
  * for all of them, because Claude Code works only in folders you trusted: trusting this one once covers those inside it.
@@ -133,13 +136,14 @@ const writeJson = (p, v) => {
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 /** Runs claude (or git) without a shell. Resolves with stdout+stderr; rejects with them on a non-zero exit. */
-function run(cmd, args, opts = {}) {
+function run(cmd, args, { spawned, ...opts } = {}) {
   return new Promise((res, rej) => {
-    execFile(cmd, args, { timeout: 90_000, maxBuffer: 8 * 1024 * 1024, ...opts }, (err, stdout, stderr) => {
+    const child = execFile(cmd, args, { timeout: 90_000, maxBuffer: 8 * 1024 * 1024, ...opts }, (err, stdout, stderr) => {
       const out = `${stdout ?? ""}${stderr ?? ""}`.replace(/\x1b\[[0-9;]*[A-Za-z]/g, "").trim();
-      if (err) return rej(Object.assign(new Error(out || err.message), { out }));
+      if (err) return rej(Object.assign(new Error(out || err.message), { out, killed: err.killed }));
       res(out);
     });
+    if (child.pid) spawned?.(child.pid);
   });
 }
 
@@ -150,7 +154,7 @@ const PROTECTED = ["Desktop", "Documents", "Downloads", "Library/Mobile Document
 const guarded = (path) => PROTECTED.some((p) => (path + "/").startsWith(p));
 
 function trustedFolders() {
-  const d = readJson(join(homedir(), ".claude.json"), {});
+  const d = readJson(join(process.env.CLAUDE_CONFIG_DIR || homedir(), ".claude.json"), {});
   const out = [];
   for (const [path, v] of Object.entries(d.projects ?? {})) {
     if (!v?.hasTrustDialogAccepted || path.includes("/.claude/worktrees/") || path === homedir()) continue;
@@ -202,16 +206,22 @@ function looseChats() {
 
 // ───────────────────────────── state ─────────────────────────────
 
-/** run_id → { bg_id, session_id, cwd, status } for the requests this Mac is running; plus recently handled commands. */
+/**
+ * run_id → { bg_id, session_id, cwd, status } for the requests this Mac is running; plus the commands handled lately:
+ * `results`, what came of each, for one that comes again because the word of it got lost; `giving`, words that are being
+ * given to Claude right now (written down before, so an agent that starts again can find out whether they were).
+ * `done` is from before results were kept, and an older agent still reads it.
+ */
 function loadState() {
   const s = readJson(STATE, {});
-  return { runs: s.runs ?? {}, done: s.done ?? [], injects: s.injects ?? {} };
+  return { runs: s.runs ?? {}, done: s.done ?? [], results: s.results ?? {}, giving: s.giving ?? {}, injects: s.injects ?? {} };
 }
 let state = loadState();
 const saveState = () => {
   // Injects wait for their delivered marker; ones older than a day never will get one.
   for (const [k, v] of Object.entries(state.injects)) if (Date.now() - (v?.at ?? 0) > 86_400_000) delete state.injects[k];
-  writeJson(STATE, { runs: state.runs, done: state.done.slice(-200), injects: state.injects });
+  for (const id of Object.keys(state.results).slice(0, -200)) delete state.results[id];
+  writeJson(STATE, { runs: state.runs, done: state.done.slice(-200), results: state.results, giving: state.giving, injects: state.injects });
 };
 
 // ───────────────────────────── commands ─────────────────────────────
@@ -219,7 +229,104 @@ const saveState = () => {
 const claudeBin = () => process.env.PRTL_CLAUDE ?? "claude";
 const safePrompt = (s) => (s.startsWith("-") ? ` ${s}` : s);
 
-const worktreeName = (runId) => `prtl-${runId.replace(/^run_/, "").slice(0, 10).toLowerCase()}`;
+/** What a command names goes into a path only through these: an id is letters, digits, - and _, a message's number is a whole number. */
+const isId = (v) => typeof v === "string" && /^[A-Za-z0-9_-]{1,100}$/.test(v);
+const isSeq = (v) => Number.isInteger(v) && v >= 0;
+/** A message's file in a session's inbox. */
+function inboxFile(sessionId, seq) {
+  if (!isId(sessionId)) throw new Error("That session's id is missing, so its messages couldn't be reached");
+  if (!isSeq(seq)) throw new Error("That message has no place in the chat, so it couldn't be queued");
+  return join(INBOX, sessionId, `${seq}.json`);
+}
+function worktreeName(runId) {
+  if (!isId(runId)) throw new Error("That chat's id can't be a folder's name");
+  return `prtl-${runId.replace(/^run_/, "").slice(0, 10).toLowerCase()}`;
+}
+
+// ── giving Claude words, once ──
+// Between "Claude has them" and "Prtl was told" the agent can be killed, and Prtl sends the command again. So it's
+// written down before Claude Code is started, with where the session will be, and looked up when the command comes again.
+
+const UNKNOWN_ARRIVED = "Prtl couldn't find out if it arrived. Look before you send it again.";
+
+/** Starts Claude Code with someone's words. `into`: where the session will be, and what's kept and said of it once it's up. */
+async function give(cmd, args, into) {
+  const mark = { at: Date.now(), pid: null, ...into };
+  const noted = cmd.id !== undefined;
+  const write = (v) => {
+    if (!noted) return;
+    if (v) state.giving[cmd.id] = v;
+    else delete state.giving[cmd.id];
+    saveState();
+  };
+  write(mark);
+  let out;
+  try {
+    out = await run(claudeBin(), args, { cwd: into.cwd, spawned: (pid) => write({ ...mark, pid }) });
+  } catch (e) {
+    // It took too long and was stopped: the session may be up all the same.
+    if (e.killed && noted) {
+      const up = await whatBecame({ ...mark, pid: 0 });
+      if (up) {
+        if (!up.ok) throw Object.assign(new Error(up.error), { unknown: true });
+        return given(cmd.run_id, mark, up.up);
+      }
+    }
+    write(null);
+    throw e;
+  }
+  const bg = parseBgId(out);
+  if (!bg && !into.bg_id) {
+    write(null);
+    throw new Error(`Claude Code said: ${out.slice(0, 300)}`);
+  }
+  return given(cmd.run_id, mark, bg ?? into.bg_id);
+}
+
+/** They were given: what's kept of the session, and what Prtl is told. */
+function given(runId, mark, bg) {
+  const before = state.runs[runId] ?? {};
+  state.runs[runId] = { ...mark.kept, bg_id: bg, ...(mark.resumes ? { bg_ids: [...new Set([...(before.bg_ids ?? []), mark.bg_id, bg].filter(Boolean))] } : {}), cwd: mark.cwd, status: "working", started_at: mark.at };
+  saveState();
+  return { ok: true, bg_id: bg, began: mark.at, ...mark.says };
+}
+
+const real = (path) => {
+  try {
+    return realpathSync(path);
+  } catch {
+    return path;
+  }
+};
+const alive = (pid) => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+};
+/**
+ * Were these words given before the agent went? Its session, when one is up since then in that folder; null when none is,
+ * so they weren't; and when Claude Code can't say, an error that says so: never a second time on a guess.
+ */
+async function whatBecame(mark) {
+  // The start outlives the agent that made it: it's still on its way.
+  if (mark.pid) for (const end = Date.now() + 60_000; alive(mark.pid) && Date.now() < end; ) await sleep(250);
+  else if (mark.pid === null) await sleep(3000);
+  const unknown = { ok: false, error: UNKNOWN_ARRIVED, unknown: true };
+  let list;
+  try {
+    list = JSON.parse(await stdout(claudeBin(), ["agents", "--json", "--all"], { timeout: 20_000 }));
+  } catch {
+    return unknown;
+  }
+  const here = list.filter((a) => (mark.session_id ? a.sessionId === mark.session_id : real(a.cwd ?? "") === real(mark.cwd)));
+  const up = here.find((a) => a.id && a.startedAt >= mark.at);
+  if (up) return { up: up.id, ok: true };
+  // Not known when it began, or whether the start was made at all.
+  return here.some((a) => a.id && typeof a.startedAt !== "number") || mark.pid === null ? unknown : null;
+}
 function mapRun(wt, value) {
   const m = readJson(RUNS_MAP, {});
   if (value) m[wt] = value;
@@ -329,11 +436,6 @@ async function refFor(top, name) {
   return name;
 }
 
-const safeName = (name, fallback) => {
-  const n = basename(String(name ?? "")).replace(/[^A-Za-z0-9._ -]+/g, "_").replace(/^\.+/, "").trim().slice(0, 80);
-  return n || fallback;
-};
-
 /** Adds .prtl/ to the repo's info/exclude once (shared by every worktree). */
 async function excludePrtl(cwd) {
   try {
@@ -385,7 +487,7 @@ async function saveAttachments(cfg, cwd, attachments) {
   return saved;
 }
 
-const withAttachments = (text, saved) => (saved.length ? `${text}\n\nAttached files (saved in your working folder; read them as needed):\n${saved.map((s) => `- ${s.path}`).join("\n")}` : text);
+const withAttachments = (text, saved) => withFiles(text, saved.map((s) => s.path));
 
 /** The current branch of a folder, waiting a moment for a new session's checkout. */
 async function currentBranch(cwd) {
@@ -493,22 +595,19 @@ async function startLoose(cfg, cmd) {
   }
   // No project: what it asks is shown under this Mac's name.
   mapRun(wt, { run_id: cmd.run_id, project: null, project_name: cfg.machine ?? null, at: new Date().toISOString() });
-  let out;
   try {
-    out = await run(claudeBin(), ["--bg", "-n", cmd.name ?? cmd.title ?? "Prtl chat", ...optionFlags(cmd.options), "--append-system-prompt", cmd.system ?? "", safePrompt(withAttachments(cmd.prompt, saved))], { cwd });
+    const done = await give(cmd, ["--bg", "-n", cmd.name ?? cmd.title ?? "Prtl chat", ...optionFlags(cmd.options), "--append-system-prompt", cmd.system ?? "", safePrompt(withAttachments(cmd.prompt, saved))], {
+      cwd,
+      kept: { session_id: null, project: null, loose: true, options: cmd.options ?? null },
+      says: { worktree: cwd, branch: null },
+    });
+    log("started with no project", cmd.run_id, done.bg_id, cwd);
+    return done;
   } catch (e) {
+    if (e.unknown) return { ok: false, error: e.message, unknown: true };
     drop();
     return { ok: false, error: explain(e, LOOSE_ROOT) };
   }
-  const bg = parseBgId(out);
-  if (!bg) {
-    drop();
-    return { ok: false, error: `Claude Code said: ${out.slice(0, 300)}` };
-  }
-  state.runs[cmd.run_id] = { bg_id: bg, session_id: null, cwd, project: null, loose: true, status: "working", started_at: Date.now(), options: cmd.options ?? null };
-  saveState();
-  log("started with no project", cmd.run_id, bg, cwd);
-  return { ok: true, bg_id: bg, worktree: cwd, branch: null };
 }
 
 /** Is there anything in a chat's folder besides what Prtl put there? */
@@ -535,6 +634,114 @@ async function mergePullRequest(cmd) {
     return { ok: false, error: e.code === "ENOENT" ? "The GitHub CLI isn't installed on this Mac: brew install gh" : String(e.text ?? e.message).trim().split("\n").slice(-2).join(" ").slice(0, 400) };
   }
   return { ok: true, pr: await pullRequestOf(cwd, String(cmd.number)) };
+}
+
+/**
+ * "Interrupt now" on messages that lie in the session's inbox: takes them out, by the same rename its hook uses, so each
+ * goes to Claude once. Those the hook took first aren't in `parts` any more. The claim has the command's name: an agent
+ * that's started again in the middle finds its own.
+ */
+function takeBack(cmd) {
+  if (!isId(cmd.id)) throw new Error("That command has no id");
+  const claims = [];
+  const files = cmd.take_inbox.parts.map((part) => [part, inboxFile(cmd.session_id, part.seq)]);
+  const parts = files.flatMap(([part, file]) => {
+    const mine = `${file}.${cmd.id}.interrupts`;
+    if (!existsSync(mine)) {
+      try {
+        renameSync(file, mine);
+      } catch {
+        return [];
+      }
+    }
+    claims.push(mine);
+    return [part];
+  });
+  return { parts, claims };
+}
+
+// ───────────── your own words (server/src/own-words.ts) ─────────────
+
+/**
+ * What Claude said in a session that's over and no hook sent (stopped in the middle of a step, a hook that was killed):
+ * to its chat, at the time it was said. `run`: the request it is; null for a session of the terminal.
+ */
+async function sendWords(cfg, sessionId, cwd, run) {
+  const file = transcriptOf(sessionId, cwd);
+  const words = file && cwd ? newWords(CONFIG_DIR, sessionId, file, { met: true, log }) : [];
+  const [chat, path] = run ? [runChat(run), `/v1/runs/${run}/events`] : [sessionChat(sessionId), `/v1/macs/sessions/${sessionId}/events`];
+  for (const m of words) BOX.save(chat, cfg, path, { kind: "message", text: m.text, data: { uuid: m.uuid }, ...(run ? {} : { cwd }) }, { at: m.at ?? Date.now(), askSharing: !run });
+  // Along with what its hooks couldn't send.
+  const shared = () => http(cfg, "GET", "/v1/me", undefined, { timeoutMs: 5000 }).then((m) => m.share_sessions !== false, () => null);
+  await BOX.deliver(chat, cfg, { budgetMs: 8000, sendMs: 5000, shared });
+}
+
+/**
+ * The words of a command as they go in. They come with the label. Bare, as the owner's own, only when Prtl says so after
+ * hearing what Claude really said last here, looked up at this moment; not when that can't be read or Prtl can't be asked.
+ */
+async function asGiven(cfg, cmd, sessionId, cwd) {
+  if (!cmd.own) return { yours: [] };
+  const last = () => lastSaid(transcriptOf(sessionId, cwd))?.uuid ?? null;
+  try {
+    const said = last();
+    const r = await http(cfg, "POST", "/v1/agent/own/resume", { command: cmd.id, said }, { timeoutMs: 8000 });
+    if (Array.isArray(r?.yours) && r.yours.length && said && last() === said) return r;
+  } catch (e) {
+    log("own words", cmd.id, e.message);
+  }
+  return { yours: [] };
+}
+
+/** The conversation goes on with these words, in a new background session. `claims`: their files, which go once it has them. */
+async function goOn(cfg, cmd, claims = []) {
+  // These words come with this turn, and what waited when the chat was stopped goes only when the owner sends it again: neither
+  // may reach it from the inbox.
+  if (isId(cmd.session_id)) for (const seq of Array.isArray(cmd.drop_inbox) ? cmd.drop_inbox : []) if (isSeq(seq)) rmSync(inboxFile(cmd.session_id, seq), { force: true });
+  const r = state.runs[cmd.run_id] ?? {};
+  const bg = cmd.bg_id ?? r.bg_id;
+  if (bg && !(await heldByNewChat(bg))) await run(claudeBin(), ["stop", bg]).catch(() => {}); // already stopped is fine (this is also "interrupt now")
+  const cwd = cmd.cwd ?? r.cwd;
+  if (cmd.kind === "lead") {
+    // Each turn is a new background session of the same conversation: the last one goes from Claude Code's list.
+    const top = cwd && existsSync(cwd) ? await git(cwd, "rev-parse", "--path-format=absolute", "--git-common-dir").then((d) => dirname(d.trim()), () => null) : null;
+    if (bg && !(await heldByNewChat(bg))) await run(claudeBin(), ["rm", bg]).catch(() => {});
+    if (top) await leadWorktree(top, basename(cwd)).catch((e) => log("coordinator folder", e.message));
+  }
+  // Archived, and its worktree removed since: put back from the branch first.
+  if (cmd.restore && cwd && !existsSync(cwd)) {
+    try {
+      await restoreCopy(cwd, cmd.restore.branch);
+      mapRun(basename(cwd), { run_id: cmd.run_id, project: cmd.restore.project ?? null, project_name: cmd.restore.project_name ?? null, at: new Date().toISOString() });
+    } catch (e) {
+      return { ok: false, error: `Couldn't bring back its copy of the code: ${e.message}` };
+    }
+  }
+  if (!cwd || !existsSync(cwd)) return { ok: false, error: `The request's folder ${cwd ?? "(unknown)"} is gone on this Mac` };
+  let saved;
+  try {
+    saved = await saveAttachments(cfg, cwd, cmd.attachments);
+  } catch (e) {
+    return { ok: false, error: e.message };
+  }
+  try {
+    await sendWords(cfg, cmd.session_id, cwd, cmd.run_id).catch((e) => log("last words", cmd.run_id, e.message));
+    const { yours, text = {} } = await asGiven(cfg, cmd, cmd.session_id, cwd);
+    const words = cmd.parts ? cmd.parts.map((p) => text[p.seq] ?? p.text).join("\n\n") + cmd.after : (text[cmd.event_seq] ?? cmd.text);
+    const done = await give(cmd, ["--bg", "--resume", cmd.session_id, ...flagsFor(cmd, cmd.options ?? r.options), "--append-system-prompt", cmd.system ?? "", safePrompt(withAttachments(words, saved))], {
+      cwd,
+      session_id: cmd.session_id,
+      resumes: true,
+      bg_id: bg ?? null,
+      kept: { ...r, session_id: cmd.session_id },
+      says: { session_id: cmd.session_id, yours },
+      claims,
+    });
+    log("resumed", cmd.run_id, done.bg_id);
+    return done;
+  } catch (e) {
+    return { ok: false, error: e.unknown ? e.message : explain(e, cwd), ...(e.unknown ? { unknown: true } : {}) };
+  }
 }
 
 const HANDLERS = {
@@ -569,23 +776,23 @@ const HANDLERS = {
       } catch (e) {
         return { ok: false, error: e.message };
       }
-      mapSession(resume, owner);
-      let out;
       try {
-        out = await run(claudeBin(), ["--bg", "--resume", resume, "-n", name, ...flags, "--append-system-prompt", cmd.system ?? "", safePrompt(withAttachments(cmd.prompt, saved))], { cwd: folder });
+        await sendWords(cfg, resume, folder, null).catch((e) => log("last words", cmd.run_id, e.message));
+        const { yours, text = {} } = await asGiven(cfg, cmd, resume, folder);
+        mapSession(resume, owner);
+        const done = await give(cmd, ["--bg", "--resume", resume, "-n", name, ...flags, "--append-system-prompt", cmd.system ?? "", safePrompt(withAttachments(text.prompt ?? cmd.prompt, saved))], {
+          cwd: folder,
+          session_id: resume,
+          kept: { session_id: resume, project: p, options: cmd.options ?? null, resumed: true },
+          says: { worktree: folder, session_id: resume, yours },
+        });
+        log("resumed session as a request", cmd.run_id, done.bg_id, folder);
+        return { ...done, branch: await currentBranch(folder) };
       } catch (e) {
+        if (e.unknown) return { ok: false, error: e.message, unknown: true };
         mapSession(resume, null);
         return { ok: false, error: explain(e, folder) };
       }
-      const bg = parseBgId(out);
-      if (!bg) {
-        mapSession(resume, null);
-        return { ok: false, error: `Claude Code said: ${out.slice(0, 300)}` };
-      }
-      state.runs[cmd.run_id] = { bg_id: bg, session_id: resume, cwd: folder, project: p, status: "working", started_at: Date.now(), options: cmd.options ?? null, resumed: true };
-      saveState();
-      log("resumed session as a request", cmd.run_id, bg, folder);
-      return { ok: true, bg_id: bg, worktree: folder, branch: await currentBranch(folder), session_id: resume };
     }
 
     // A coordinator starting over: the session it had here must not go on beside the new one, and it leaves Claude
@@ -612,72 +819,46 @@ const HANDLERS = {
       return { ok: false, error: e.message };
     }
     mapRun(wt, owner);
-    let out;
     try {
-      out = await run(claudeBin(), ["--bg", "-n", name, ...flags, "--append-system-prompt", cmd.system ?? "", safePrompt(withAttachments(cmd.prompt, saved))], { cwd: made.path });
+      const done = await give(cmd, ["--bg", "-n", name, ...flags, "--append-system-prompt", cmd.system ?? "", safePrompt(withAttachments(cmd.prompt, saved))], {
+        cwd: made.path,
+        kept: { session_id: null, project: p, options: cmd.options ?? null, checkpoint: cmd.checkpoint === true, ...(lead ? { kind: "lead" } : {}) },
+        says: { worktree: made.path, branch: made.branch },
+      });
+      log("started", cmd.run_id, done.bg_id, made.path);
+      return { ...done, branch: lead ? null : (made.branch ?? (await currentBranch(made.path))) };
     } catch (e) {
+      if (e.unknown) return { ok: false, error: e.message, unknown: true };
       mapRun(wt, null);
       await dropWorktree(top, made, wt);
       return { ok: false, error: explain(e, p.path) };
     }
-    const bg = parseBgId(out);
-    if (!bg) {
-      mapRun(wt, null);
-      await dropWorktree(top, made, wt);
-      return { ok: false, error: `Claude Code said: ${out.slice(0, 300)}` };
-    }
-    state.runs[cmd.run_id] = { bg_id: bg, session_id: null, cwd: made.path, project: p, status: "working", started_at: Date.now(), options: cmd.options ?? null, checkpoint: cmd.checkpoint === true, ...(lead ? { kind: "lead" } : {}) };
-    saveState();
-    log("started", cmd.run_id, bg, made.path);
-    return { ok: true, bg_id: bg, worktree: made.path, branch: lead ? null : (made.branch ?? (await currentBranch(made.path))) };
   },
 
   async reply(cfg, cmd) {
-    const r = state.runs[cmd.run_id] ?? {};
-    const bg = cmd.bg_id ?? r.bg_id;
-    if (bg && !(await heldByNewChat(bg))) await run(claudeBin(), ["stop", bg]).catch(() => {}); // already stopped is fine (this is also "interrupt now")
-    const cwd = cmd.cwd ?? r.cwd;
-    if (cmd.kind === "lead") {
-      // These words come with this turn: they mustn't reach it a second time from the inbox.
-      if (/^[A-Za-z0-9_-]{1,100}$/.test(cmd.session_id ?? "")) for (const seq of Array.isArray(cmd.drop_inbox) ? cmd.drop_inbox : []) if (Number.isInteger(seq)) rmSync(join(INBOX, cmd.session_id, `${seq}.json`), { force: true });
-      // Each turn is a new background session of the same conversation: the last one goes from Claude Code's list.
-      const top = cwd && existsSync(cwd) ? await git(cwd, "rev-parse", "--path-format=absolute", "--git-common-dir").then((d) => dirname(d.trim()), () => null) : null;
-      if (bg && !(await heldByNewChat(bg))) await run(claudeBin(), ["rm", bg]).catch(() => {});
-      if (top) await leadWorktree(top, basename(cwd)).catch((e) => log("coordinator folder", e.message));
-    }
-    // Archived, and its worktree removed since: put back from the branch first.
-    if (cmd.restore && cwd && !existsSync(cwd)) {
-      try {
-        await restoreCopy(cwd, cmd.restore.branch);
-        mapRun(basename(cwd), { run_id: cmd.run_id, project: cmd.restore.project ?? null, project_name: cmd.restore.project_name ?? null, at: new Date().toISOString() });
-      } catch (e) {
-        return { ok: false, error: `Couldn't bring back its copy of the code: ${e.message}` };
-      }
-    }
-    if (!cwd || !existsSync(cwd)) return { ok: false, error: `The request's folder ${cwd ?? "(unknown)"} is gone on this Mac` };
-    let saved;
-    try {
-      saved = await saveAttachments(cfg, cwd, cmd.attachments);
-    } catch (e) {
-      return { ok: false, error: e.message };
-    }
-    let out;
-    try {
-      out = await run(claudeBin(), ["--bg", "--resume", cmd.session_id, ...flagsFor(cmd, cmd.options ?? r.options), "--append-system-prompt", cmd.system ?? "", safePrompt(withAttachments(cmd.text, saved))], { cwd });
-    } catch (e) {
-      return { ok: false, error: explain(e, cwd) };
-    }
-    const newBg = parseBgId(out) ?? bg;
-    state.runs[cmd.run_id] = { ...r, bg_id: newBg, bg_ids: [...new Set([...(r.bg_ids ?? []), bg, newBg].filter(Boolean))], session_id: cmd.session_id, cwd, status: "working", started_at: Date.now() };
-    saveState();
-    log("resumed", cmd.run_id, newBg);
-    return { ok: true, bg_id: newBg, session_id: cmd.session_id };
+    if (!cmd.take_inbox) return goOn(cfg, cmd);
+    const { parts, claims } = takeBack(cmd);
+    const { after = "" } = cmd.take_inbox;
+    // Claude was handed all of it just now: nothing to interrupt it for, and nothing was begun.
+    if (!parts.length && !after) return { ok: true, nothing: true };
+    const done = await goOn(cfg, { ...cmd, parts, after, attachments: parts.flatMap((p) => p.attachments ?? []) }, claims);
+    for (const f of claims) rmSync(f, { force: true });
+    return done;
   },
 
   /** Steer: the owner's words wait in the inbox until the session's next tool call (inbox.mjs) or its Stop. */
   async inject(cfg, cmd) {
-    const sid = typeof cmd.session_id === "string" && /^[A-Za-z0-9_-]{1,100}$/.test(cmd.session_id) ? cmd.session_id : null;
-    if (!sid) return { ok: false, error: "That session's id is missing, so the message couldn't be queued" };
+    const sid = cmd.session_id;
+    const seq = cmd.event_seq;
+    let file;
+    try {
+      file = inboxFile(sid, seq);
+    } catch (e) {
+      return { ok: false, error: e.message };
+    }
+    const mark = state.giving[cmd.id];
+    // The agent went between putting it there and saying so. What it renames from is gone: it's there, or Claude's hook took it.
+    if (mark?.tmp && !existsSync(mark.tmp)) return { ok: true };
     const cwd = cmd.cwd ?? state.runs[cmd.run_id]?.cwd ?? null;
     let saved = [];
     if (Array.isArray(cmd.attachments) && cmd.attachments.length) {
@@ -688,18 +869,28 @@ const HANDLERS = {
         return { ok: false, error: e.message };
       }
     }
-    const seq = Number(cmd.event_seq);
-    if (!Number.isInteger(seq) || seq < 0) return { ok: false, error: "That message has no place in the chat, so it couldn't be queued" };
     // One file per message, written whole then renamed in: the session's hook claims each file atomically, so a
     // message never arrives twice or half-written, even while the hook is reading the others.
-    const box = join(INBOX, sid);
-    mkdirSync(box, { recursive: true, mode: 0o700 });
-    const file = join(box, `${seq}.json`);
+    mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
     const tmp = join(INBOX, `${sid}-${seq}.${process.pid}.tmp`);
-    writeFileSync(tmp, JSON.stringify({ event_seq: seq, text: String(cmd.text ?? ""), attachments: saved.map((s) => s.path), ...(cwd ? { cwd } : {}), ...(cmd.from === "lead" ? { from: "lead" } : {}), ...(cmd.about === "answer" ? { about: "answer" } : {}), at: new Date().toISOString() }), { mode: 0o600 });
-    renameSync(tmp, file);
-    state.injects[`${sid}-${cmd.event_seq}`] = { run_id: cmd.run_id ?? null, cwd, at: Date.now() };
+    const words = {
+      event_seq: seq,
+      text: String(cmd.text ?? ""),
+      attachments: saved.map((s) => s.path),
+      ...(cwd ? { cwd } : {}),
+      ...(cmd.from === "lead" ? { from: "lead" } : {}),
+      ...(cmd.about === "answer" ? { about: "answer" } : {}),
+      // Prtl has these as the owner's own, from their sign-in (server/src/own-words.ts).
+      ...(isId(cmd.own) ? { own: cmd.own } : {}),
+      // A chat Prtl started: what's left at the end of its turn, Prtl sends as the next one.
+      ...(cmd.at_end === true ? { at_end: true } : {}),
+      at: new Date().toISOString(),
+    };
+    writeFileSync(tmp, JSON.stringify(words), { mode: 0o600 });
+    state.injects[`${sid}-${seq}`] = { run_id: cmd.run_id ?? null, cwd, at: Date.now() };
+    if (cmd.id !== undefined) state.giving[cmd.id] = { at: Date.now(), tmp };
     saveState();
+    renameSync(tmp, file);
     return { ok: true };
   },
 
@@ -774,22 +965,20 @@ const HANDLERS = {
       return { ok: false, error: e.message };
     }
     mapRun(wt, { run_id: cmd.run_id, project: p.slug ?? null, project_name: p.name ?? null, at: new Date().toISOString() });
-    let text;
     try {
-      text = await run(claudeBin(), ["--bg", "--resume", cmd.session_id, "-n", cmd.name ?? "Prtl request", ...optionFlags(cmd.options), "--append-system-prompt", cmd.system ?? "", safePrompt(withAttachments(cmd.prompt, saved))], { cwd: place.path });
+      const done = await give(cmd, ["--bg", "--resume", cmd.session_id, "-n", cmd.name ?? "Prtl request", ...optionFlags(cmd.options), "--append-system-prompt", cmd.system ?? "", safePrompt(withAttachments(cmd.prompt, saved))], {
+        cwd: place.path,
+        session_id: cmd.session_id,
+        kept: { session_id: cmd.session_id, project: p, options: cmd.options ?? null, checkpoint: true },
+        says: { worktree: place.path, branch: place.branch, session_id: cmd.session_id },
+      });
+      log("adopted", cmd.run_id, done.bg_id, place.path);
+      return done;
     } catch (e) {
+      if (e.unknown) return { ok: false, error: e.message, unknown: true };
       mapRun(wt, null);
       return { ok: false, error: explain(e, p.path) };
     }
-    const bg = parseBgId(text);
-    if (!bg) {
-      mapRun(wt, null);
-      return { ok: false, error: `Claude Code said: ${text.slice(0, 300)}` };
-    }
-    state.runs[cmd.run_id] = { bg_id: bg, session_id: cmd.session_id, cwd: place.path, project: p, status: "working", started_at: Date.now(), options: cmd.options ?? null, checkpoint: true };
-    saveState();
-    log("adopted", cmd.run_id, bg, place.path);
-    return { ok: true, bg_id: bg, worktree: place.path, branch: place.branch, session_id: cmd.session_id };
   },
 
   /** The chat carried on at another Mac while this one slept: stop this copy. Its files stay as they are. */
@@ -828,6 +1017,7 @@ const HANDLERS = {
       }
       if (!(await gone(a.pid))) return { ok: false, error: "Claude didn't quit: close it on the Mac" };
     }
+    await sendWords(cfg, cmd.session_id, cmd.cwd, null).catch((e) => log("last words", cmd.session_id, e.message));
     return { ok: true, at: Date.now() };
   },
 
@@ -837,9 +1027,12 @@ const HANDLERS = {
     } catch (e) {
       if (!/not running|no such|already|not found/i.test(String(e.out ?? e.message))) return { ok: false, error: explain(e, "") };
     }
-    if (state.runs[cmd.run_id]) state.runs[cmd.run_id].status = "stopped";
+    const r = state.runs[cmd.run_id];
+    if (r) r.status = "stopped";
     saveState();
-    return { ok: true };
+    // Said before a step that never ended: no hook sends that.
+    if (r?.session_id) await sendWords(cfg, r.session_id, r.cwd, cmd.run_id).catch((e) => log("last words", cmd.run_id, e.message));
+    return { ok: true, ...(await filesLeft(r?.cwd)) };
   },
 
   /** The request was archived: its worktree goes, if nothing in it would be lost. */
@@ -854,7 +1047,7 @@ const HANDLERS = {
     for (const id of ids) if (await heldByNewChat(id)) return { ok: true, removed: false, reason: "a new chat is working in it" };
     for (const id of ids) await run(claudeBin(), ["stop", id]).catch(() => {});
     const reason = await unsaved(path, await currentBranch(path));
-    if (reason) return { ok: true, removed: false, reason };
+    if (reason) return { ok: true, removed: false, reason, ...(await filesLeft(path)) };
     try {
       await removeCopy(path);
     } catch (e) {
@@ -879,7 +1072,7 @@ const HANDLERS = {
     // Work that isn't saved is never thrown away unasked: `force` is your yes, after being told what's in it.
     if (ours && !cmd.force && existsSync(wtPath)) {
       const reason = await unsaved(wtPath, await currentBranch(wtPath));
-      if (reason) return { ok: false, unsaved: reason, error: `${reason}, so its copy was kept` };
+      if (reason) return { ok: false, unsaved: reason, error: `${reason}, so its copy was kept`, ...(await filesLeft(wtPath)) };
     }
     for (const id of ids) {
       await run(claudeBin(), ["stop", id]).catch(() => {});
@@ -917,7 +1110,7 @@ const HANDLERS = {
 
 /** Where a permission rule of this destination is written. */
 function settingsFile(destination, cwd) {
-  if (destination === "userSettings") return join(homedir(), ".claude", "settings.json");
+  if (destination === "userSettings") return join(claudeDir(), "settings.json");
   if (!cwd) return null;
   if (destination === "projectSettings") return join(cwd, ".claude", "settings.json");
   if (destination === "localSettings") return join(cwd, ".claude", "settings.local.json");
@@ -1143,33 +1336,60 @@ function tellRun(cfg, runId, body) {
 }
 
 const handling = new Set();
-async function handle(cfg, cmd) {
-  if (!cmd?.id || handling.has(cmd.id)) return;
-  if (state.done.includes(cmd.id)) {
-    // Done before, but the ack didn't arrive: ack again (the server ignores duplicates).
-    await http(cfg, "POST", `/v1/agent/cmds/${cmd.id}/ack`, { ok: true }).catch(() => {});
-    return;
+/** A look changes nothing and is only worth what's there now: one that comes again is made again. */
+const LOOKS = new Set(["inspect", "pr"]);
+
+/** What came of a command, done now or before: the same words are never given twice, and a repeat hears what came of the first. */
+async function outcome(cfg, cmd) {
+  if (Object.hasOwn(state.results, cmd.id)) return state.results[cmd.id];
+  // Done by an agent from before results were kept.
+  if (state.done.includes(cmd.id) && !LOOKS.has(cmd.type)) return { ok: true };
+  const mark = state.giving[cmd.id];
+  if (mark && !mark.tmp) {
+    const was = await whatBecame(mark);
+    if (was) {
+      for (const f of mark.claims ?? []) rmSync(f, { force: true });
+      log("cmd", cmd.type, cmd.id, was.ok ? `was given before the agent went (${was.up})` : "can't tell whether it was given");
+      if (!was.ok) return was;
+      const said = given(cmd.run_id, mark, was.up);
+      return said.worktree && !said.branch && cmd.kind !== "lead" ? { ...said, branch: await currentBranch(said.worktree) } : said;
+    }
+    delete state.giving[cmd.id];
   }
+  if (!Object.hasOwn(HANDLERS, cmd.type)) return { ok: false, error: `This Mac's Prtl agent doesn't know "${cmd.type}": update the plugin` };
+  return HANDLERS[cmd.type](cfg, cmd);
+}
+
+async function handle(cfg, cmd) {
+  if (!isId(cmd?.id) || handling.has(cmd.id)) return;
   handling.add(cmd.id);
   log("cmd", cmd.type, cmd.run_id, cmd.id);
-  let result;
   try {
-    result = HANDLERS[cmd.type] ? await HANDLERS[cmd.type](cfg, cmd) : { ok: false, error: `This Mac's Prtl agent doesn't know "${cmd.type}": update the plugin` };
-  } catch (e) {
-    result = { ok: false, error: String(e.message ?? e).slice(0, 500) };
-  }
-  state.done.push(cmd.id);
-  saveState();
-  for (let i = 0; i < 5; i++) {
+    let result;
     try {
-      await http(cfg, "POST", `/v1/agent/cmds/${cmd.id}/ack`, result);
-      break;
+      result = await outcome(cfg, cmd);
     } catch (e) {
-      log("ack failed", cmd.id, e.message);
-      await sleep(2000 * (i + 1));
+      result = { ok: false, error: String(e.message ?? e).slice(0, 500) };
     }
+    // In one write: it's done with this result, and no longer being given.
+    if (!LOOKS.has(cmd.type)) {
+      state.results[cmd.id] = result;
+      if (!state.done.includes(cmd.id)) state.done.push(cmd.id);
+    }
+    delete state.giving[cmd.id];
+    saveState();
+    for (let i = 0; i < 5; i++) {
+      try {
+        await http(cfg, "POST", `/v1/agent/cmds/${cmd.id}/ack`, { ...result, sent_at: Date.now() });
+        break;
+      } catch (e) {
+        log("ack failed", cmd.id, e.message);
+        await sleep(2000 * (i + 1));
+      }
+    }
+  } finally {
+    handling.delete(cmd.id);
   }
-  handling.delete(cmd.id);
 }
 
 // ───────────────────────────── watcher ─────────────────────────────
@@ -1490,8 +1710,8 @@ const safeRead = (f) => {
 
 /** Project, user and installed-plugin commands and skills (project first, a name once). */
 export function slashCommands(projectPath, home = homedir()) {
-  const all = [...commandsIn(join(projectPath, ".claude"), "project"), ...commandsIn(join(home, ".claude"), "user")];
-  const installed = readJson(join(home, ".claude", "plugins", "installed_plugins.json"), {}).plugins ?? {};
+  const all = [...commandsIn(join(projectPath, ".claude"), "project"), ...commandsIn(claudeDir(home), "user")];
+  const installed = readJson(join(claudeDir(home), "plugins", "installed_plugins.json"), {}).plugins ?? {};
   for (const [key, versions] of Object.entries(installed)) {
     const plugin = key.split("@")[0];
     const path = Array.isArray(versions) ? versions[versions.length - 1]?.installPath : null;
@@ -1653,22 +1873,24 @@ const needAwake = () => livePreviews() > 0 || Object.values(state.runs).some((r)
 /** The files launchd's copy is made of. A new Claude Code session refreshes them when the plugin was updated. */
 // prtl.mjs and inbox.mjs: the coordinator's session runs Prtl's MCP server from here.
 // Copied in this order: what older copies don't have comes before the files that need it.
-const COPIED = ["outbox.mjs", "link.mjs", "status.mjs", "copies.mjs", "pull-request.mjs", "agent.mjs", "prtl.mjs", "inbox.mjs", "legacy-install.mjs", "live.mjs", "sessions.mjs", "team.mjs", "project-icons.mjs"];
-const ownFiles = () => COPIED.map((f) => join(dirname(fileURLToPath(import.meta.url)), f));
+const COPIED = ["outbox.mjs", "said.mjs", "upkeep.mjs", "link.mjs", "status.mjs", "copies.mjs", "pull-request.mjs", "agent.mjs", "prtl.mjs", "inbox.mjs", "own.mjs", "legacy-install.mjs", "live.mjs", "sessions.mjs", "team.mjs", "project-icons.mjs"];
+const HERE = dirname(fileURLToPath(import.meta.url));
+const ownFiles = () => COPIED.map((f) => join(HERE, f));
 
 async function runAgent() {
   const cfg = loadConfig();
   if (!cfg) throw new Error("This Mac isn't paired with Prtl. Run: prtl pair");
   log(`agent starting · ${cfg.machine} · ${cfg.url}`);
   reapPreviews().then((n) => n && log(`ended ${n} left over from a preview`), () => {});
-  const started = fingerprint(ownFiles());
-  // launchd starts it again at once, with the new files.
+  const lookAtFiles = keeper({ names: COPIED, driver: driverSource(), log });
+  // Older files are put back also while it's busy. For newer ones launchd starts it again at once. (Sessions of any
+  // version look for these words in agent.mjs: without them they'd restart it themselves, in the middle of something.)
   setInterval(() => {
-    if (!busy() && fingerprint(ownFiles()) !== started) {
+    if (lookAtFiles() === "restart" && !busy()) {
       log("the plugin was updated: restarting");
       process.exit(0);
     }
-  }, 60_000);
+  }, COPY_LOOK_MS);
   const stopWatching = watchSleep({
     log,
     onSleep: () => {
@@ -1774,6 +1996,7 @@ async function runAgent() {
   await link.run();
 }
 
+const COPY_LOOK_MS = Number(process.env.PRTL_COPY_LOOK_MS) || 15_000;
 const LINK_MARK_MS = Number(process.env.PRTL_LINK_MARK_MS) || 10_000;
 /** Tests only: the connection's times (link.mjs), as JSON. */
 const LINK_TIMES = process.env.PRTL_LINK_TIMES ? JSON.parse(process.env.PRTL_LINK_TIMES) : {};
@@ -1792,7 +2015,7 @@ export function updateCopy() {
   if (!existsSync(PLIST) || !existsSync(COPY)) return false;
   if (fingerprint(ownFiles()) === fingerprint(COPIED.map((f) => join(CONFIG_DIR, f)))) return false;
   const restartsItself = readFileSync(COPY, "utf8").includes("the plugin was updated: restarting");
-  refreshCopy();
+  if (!refreshCopy()) return false;
   if (!restartsItself)
     try {
       execFileSync("launchctl", ["kickstart", "-k", `gui/${process.getuid()}/${LABEL}`], { stdio: "ignore", timeout: 5000 });
@@ -1800,19 +2023,22 @@ export function updateCopy() {
   return true;
 }
 
-/** launchd can't read ~/Desktop without a privacy prompt, so it runs a copy kept in ~/.config/prtl. */
-function refreshCopy() {
+/**
+ * launchd can't read ~/Desktop without a privacy prompt, so it runs a copy kept in ~/.config/prtl. Newer files stay
+ * (upkeep.mjs). `asked`: you ran `prtl agent on`.
+ */
+function refreshCopy(asked = false) {
+  if (resolve(HERE) === resolve(CONFIG_DIR)) return false; // the copy itself
   try {
-    mkdirSync(CONFIG_DIR, { recursive: true, mode: 0o700 });
-    for (const f of ownFiles()) if (resolve(f) !== resolve(CONFIG_DIR, basename(f))) copyFileSync(f, join(CONFIG_DIR, basename(f)));
-    copyDriver(join(CONFIG_DIR, "ios-driver"));
+    return mayReplace(CONFIG_DIR, { asked }) && putFiles(CONFIG_DIR, filesIn(HERE, COPIED, driverSource()));
   } catch (e) {
     log("copy failed", e.message);
+    return false;
   }
 }
 
 async function agentOn() {
-  refreshCopy();
+  refreshCopy(true);
   const claude = (() => {
     try {
       return execFileSync("/bin/sh", ["-lc", "command -v claude"], { encoding: "utf8" }).trim();
@@ -1822,12 +2048,14 @@ async function agentOn() {
   })();
   const path = [...new Set([dirname(nodePath()), claude ? dirname(claude) : null, ...(process.env.PATH ?? "").split(":"), "/usr/local/bin", "/opt/homebrew/bin", "/usr/bin", "/bin"].filter(Boolean))].join(":");
   const esc = (s) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;");
+  // launchd starts it with nothing of yours: where your Claude Code keeps its things has to go along.
+  const env = { PATH: path, HOME: homedir(), ...(process.env.CLAUDE_CONFIG_DIR ? { CLAUDE_CONFIG_DIR: resolve(process.env.CLAUDE_CONFIG_DIR) } : {}) };
   const plist = `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
   <key>Label</key><string>${LABEL}</string>
   <key>ProgramArguments</key><array><string>${esc(nodePath())}</string><string>${esc(COPY)}</string><string>run</string></array>
-  <key>EnvironmentVariables</key><dict><key>PATH</key><string>${esc(path)}</string><key>HOME</key><string>${esc(homedir())}</string></dict>
+  <key>EnvironmentVariables</key><dict>${Object.entries(env).map(([k, v]) => `<key>${k}</key><string>${esc(v)}</string>`).join("")}</dict>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
   <key>ThrottleInterval</key><integer>10</integer>
@@ -1880,7 +2108,7 @@ export async function cli(cmd, args) {
     if (sub === "run") return runAgent();
     if (sub === "on") return agentOn();
     if (sub === "off") return agentOff();
-    if (sub === "refresh-copy") return refreshCopy();
+    if (sub === "refresh-copy") return void refreshCopy(true);
     const cfg = loadConfig();
     const projects = cfg ? await http(cfg, "GET", "/v1/agent/projects").catch((e) => ({ error: e.message })) : null;
     console.log(JSON.stringify({ running: agentRunning(), launchd: existsSync(PLIST), log: LOG, projects: projects?.projects ?? projects }, null, 2));
@@ -1930,4 +2158,4 @@ if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.m
 }
 
 // For plugin/test: the command handlers and what they share. Importing this file runs nothing.
-export { COPIED, HANDLERS, saveCheckpoints, state as agentState, reportDelivered, reportSessions, watch, watchFolders, hello, optionFlags, parseNumstatZ, parseNameStatusZ, diffAgainstBase, looseChats, LOOSE_ROOT, remoteOf };
+export { COPIED, HANDLERS, handle, saveCheckpoints, state as agentState, reportDelivered, reportSessions, watch, watchFolders, hello, optionFlags, parseNumstatZ, parseNameStatusZ, diffAgainstBase, looseChats, LOOSE_ROOT, remoteOf };

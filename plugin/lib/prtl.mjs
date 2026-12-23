@@ -15,13 +15,16 @@
 //   prtl agent [on|off|status|run]      the Prtl agent: runs requests from Prtl's project pages (lib/agent.mjs)
 //   prtl project [add [folder]|list]    make this folder a Prtl project (a page for the app, requests run here)
 
-import { readFileSync, writeFileSync, mkdirSync, existsSync, appendFileSync, rmSync, statSync, copyFileSync, realpathSync, openSync, readSync, closeSync, renameSync } from "node:fs";
+import { readFileSync, writeFileSync, mkdirSync, existsSync, appendFileSync, rmSync, statSync, copyFileSync, realpathSync, renameSync } from "node:fs";
 import { execFileSync, spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { homedir, hostname } from "node:os";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { ANSWERS, outbox, runChat, sessionChat } from "./outbox.mjs";
+import { ownFile } from "./own.mjs";
+import { MAX_MESSAGE_CHARS, lastSaid, newWords, patchTable, safeId } from "./said.mjs";
 import { repoOf } from "./sessions.mjs";
 import { forgetStatus, noteAsk, notePickedUp, noteSent, noteSession, sentAsks } from "./status.mjs";
 
@@ -40,7 +43,7 @@ const MAX_HOOK_WAIT_S = 570; // Elicitation and Prtl requests; Claude Code gives
 const LONG_WAIT_S = 86400 - 60;
 const AT_MAC_IDLE_S = 120; // touched more recently than this: you're at the Mac, so the phone isn't buzzed yet
 // Kept here, not read from plugin.json: the launchd copy of this file runs alone (plugin/test checks they match).
-const PLUGIN_VERSION = "0.7.0";
+const PLUGIN_VERSION = "0.8.0";
 const CONTRACT = 2;
 const CLIENT_HEADER = `plugin/${PLUGIN_VERSION} contract/${CONTRACT}`;
 
@@ -579,110 +582,36 @@ function stepData(input) {
   return { tool, group: stepGroup(tool), target };
 }
 
-const TRANSCRIPTS = join(CONFIG_DIR, "transcripts.json");
 const TASKS = join(CONFIG_DIR, "tasks.json");
 const INBOX = join(CONFIG_DIR, "inbox");
-const MAX_MESSAGE_CHARS = 20_000;
-const FIRST_LOOK_BYTES = 200_000; // a session we meet mid-way: only its recent end, never the whole history
-const MAX_READ_BYTES = 4_000_000;
 const MAX_MESSAGES_PER_HOOK = 40;
-const STATE_KEEP_MS = 7 * 86_400_000;
 
-const safeId = (s) => (typeof s === "string" && /^[A-Za-z0-9_-]{1,100}$/.test(s) ? s : null);
-
-/** Read-modify-write of one per-session table file (transcripts.json, tasks.json); old entries fall away. */
-function patchTable(path, sessionId, update) {
-  try {
-    const all = readJson(path) ?? {};
-    const now = Date.now();
-    for (const [k, v] of Object.entries(all)) if (!(now - (v?.at ?? 0) < STATE_KEEP_MS)) delete all[k];
-    const next = update(all[sessionId]);
-    all[sessionId] = { ...next, at: now };
-    const keys = Object.keys(all);
-    if (keys.length > 200) for (const k of keys.slice(0, keys.length - 200)) delete all[k];
-    writeJson(path, all);
-    return all[sessionId];
-  } catch (e) {
-    log("table error", path, e.message);
-    return null;
-  }
-}
+/** Claude's new words in this session's transcript since the last look (said.mjs). */
+const newMessages = (input, opts) => newWords(CONFIG_DIR, input.session_id, input.transcript_path, { ...opts, log });
 
 /**
- * Claude's new words in the transcript since the last look: [{uuid: "<entry uuid>:<block index>", text}].
- * The offset per session lives in transcripts.json and moves before they're saved to go out (outbox.mjs keeps them until
- * Prtl has them); it restarts at 0 when the file shrank. `skip` is the text of the block that is the result.
+ * The transcript's name for what Claude said last, when a turn ends with `words`. It's written there about when this hook
+ * begins, so it's waited for a little. A name says that what's shown is those words, so there's none (null) when there
+ * are none, when they're too long to be shown whole, and when it isn't found: then a reply gets the label.
  */
-function newMessages(input, { skip = null, prime = false } = {}) {
-  const sid = safeId(input.session_id);
-  const file = input.transcript_path;
-  if (!sid || typeof file !== "string" || !file) return [];
-  let size;
-  try {
-    size = statSync(file).size;
-  } catch {
-    return [];
+async function nameOfLast(input, words) {
+  if (typeof input.transcript_path !== "string" || !words || words.length >= MAX_MESSAGE_CHARS) return null;
+  for (let i = 0; i < 20; i++) {
+    const last = lastSaid(input.transcript_path);
+    if (last && words.endsWith(last.text)) return last.uuid;
+    await sleep(100);
   }
-  const known = readJson(TRANSCRIPTS)?.[sid];
-  if (prime) {
-    // SessionStart: what is already in the file (a resumed conversation) is history, not news.
-    if (!known) patchTable(TRANSCRIPTS, sid, () => ({ offset: size }));
-    return [];
-  }
-  let offset = typeof known?.offset === "number" ? known.offset : Math.max(0, size - FIRST_LOOK_BYTES);
-  if (size < offset) offset = 0;
-  if (size === offset) {
-    if (!known || known.offset !== offset) patchTable(TRANSCRIPTS, sid, () => ({ offset }));
-    return [];
-  }
-  let buf;
-  try {
-    const len = Math.min(size - offset, MAX_READ_BYTES);
-    buf = Buffer.alloc(len);
-    const fd = openSync(file, "r");
-    try {
-      readSync(fd, buf, 0, len, offset);
-    } finally {
-      closeSync(fd);
-    }
-  } catch (e) {
-    log("transcript read", e.message);
-    return [];
-  }
-  // Only whole lines count; a half-written last line waits for the next look. A first look starting mid-line skips it.
-  let start = 0;
-  if (!known && offset > 0) {
-    const nl = buf.indexOf(10);
-    start = nl < 0 ? buf.length : nl + 1;
-  }
-  const end = buf.lastIndexOf(10) + 1;
-  patchTable(TRANSCRIPTS, sid, () => ({ offset: offset + Math.max(end, start) }));
-  if (end <= start) return [];
-  const out = [];
-  const want = typeof skip === "string" ? skip.trim() : null;
-  for (const line of buf.subarray(start, end).toString("utf8").split("\n")) {
-    if (!line.includes('"assistant"')) continue;
-    let e;
-    try {
-      e = JSON.parse(line);
-    } catch {
-      continue;
-    }
-    if (e?.type !== "assistant" || e.isSidechain || typeof e.uuid !== "string" || !Array.isArray(e.message?.content)) continue;
-    e.message.content.forEach((b, i) => {
-      if (b?.type !== "text" || typeof b.text !== "string") return;
-      const text = b.text.trim();
-      if (!text || (want && text === want)) return;
-      out.push({ uuid: `${e.uuid}:${i}`, text: text.slice(0, MAX_MESSAGE_CHARS) });
-    });
-  }
-  return out;
+  return null;
 }
 
-/** Posts Claude's new words as `message` events, oldest first. */
-async function postMessages(cfg, input, opts) {
+function saveMessages(cfg, input, opts) {
   const list = newMessages(input, opts).slice(-MAX_MESSAGES_PER_HOOK);
   for (const m of list) saveChatEvent(cfg, input, { kind: "message", text: m.text, data: { uuid: m.uuid } });
+  return list;
+}
+/** Posts Claude's new words as `message` events, oldest first. */
+async function postMessages(cfg, input, opts) {
+  const list = saveMessages(cfg, input, opts);
   const chat = chatOf(input);
   if (list.length && chat) await deliver(cfg, chat);
 }
@@ -785,16 +714,61 @@ async function chatEvent(cfg, input, body) {
  * The waiting messages for a session as one text, and whose they are (inbox.mjs's reader: one file per message).
  * Imported lazily: only hooks ever need it.
  */
-async function takeMessages(sessionId, cwd) {
+async function takeMessages(sessionId, cwd, leave) {
   try {
     const { takeInbox: take } = await import("./inbox.mjs");
-    return take(sessionId, cwd, CONFIG_DIR);
+    return take(sessionId, cwd, CONFIG_DIR, leave);
   } catch (e) {
     log("inbox", e?.message ?? String(e));
     return null;
   }
 }
 const takeInbox = async (sessionId, cwd) => (await takeMessages(sessionId, cwd))?.text ?? null;
+
+// ── the owner's own words (hooks/register.mjs is the mod in this session, own.mjs says what the two leave each other) ──
+
+const own = (sid, kind) => ownFile(CONFIG_DIR, sid, kind);
+/** What the mod in this very turn wrote. null: there's none, or none that runs. */
+const modNow = (input) => {
+  const m = safeId(input.session_id) && input.prompt_id ? readJson(own(input.session_id, "mod")) : null;
+  return m?.turn === input.prompt_id ? m : null;
+};
+/** Who began this turn, as the mod saw it: "own" (Prtl submitted what the owner wrote), "person" or "other". */
+const whoBegan = (input) => (safeId(input.session_id) && input.prompt_id && readJson(own(input.session_id, "mod"))?.who?.[input.prompt_id]) || "person";
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+/** The mod looks every 2 s; once it says it's asking Prtl, or has them, it gets longer. */
+const MOD_MS = { null: Number(process.env.PRTL_MOD_MS ?? 8000), asking: 60_000, taken: 150_000 };
+
+/**
+ * The turn ended with these of the owner's own words waiting: the mod submits them as theirs. Returns those that went,
+ * and those this hook may give with the label. In neither: Claude had them another way.
+ */
+async function asYours(cfg, input, ids, files = []) {
+  if (!modNow(input)?.yours) return { went: [], left: ids };
+  const sid = input.session_id;
+  const n = randomUUID();
+  writeJson(own(sid, "ask"), { n, ids, turn: input.prompt_id, files });
+  const since = Date.now();
+  for (;;) {
+    await sleep(250);
+    const said = readJson(own(sid, "said"));
+    const state = said?.n === n ? said.state : null;
+    if (state === "entered") return { went: said.ids, left: [] };
+    if (state === "late" || state === "none" || Date.now() - since > (MOD_MS[state] ?? 0)) break;
+  }
+  rmSync(own(sid, "ask"), { force: true });
+  // Prtl knows whether the mod has them all the same. Until it says, they aren't given: better late than twice.
+  for (let wait = 1000; ; wait = Math.min(wait * 2, 30_000)) {
+    try {
+      const { ids: left } = await http(cfg, "POST", "/v1/agent/own/take", { ids, as: "note" }, { timeoutMs: 8000 });
+      return { went: [], left };
+    } catch (e) {
+      log("own words", e.message);
+      if (e.status >= 400 && e.status < 500 && e.status !== 429) return { went: [], left: ids };
+    }
+    await sleep(wait);
+  }
+}
 
 /** Answers in hand that Claude hasn't been given yet. */
 const IN_HAND = [];
@@ -1068,39 +1042,65 @@ function rewake(text) {
 }
 
 async function turnEnded(cfg, input) {
+  const last = String(input.last_assistant_message ?? "").trim();
+  // Any other session shows in Prtl as a terminal chat; that post runs beside the question to the phone.
+  let posted = null;
+  let named = null;
+  const name = () => (named ??= nameOfLast(input, last));
+  const post = () =>
+    (posted ??= (async () => {
+      if (!(await sharing(cfg))) return;
+      await postMessages(cfg, input, { skip: last });
+      if (last) await chatEvent(cfg, input, { kind: "result", text: last.slice(0, 60_000), data: { uuid: await name() } });
+    })());
+  const { waiting } = await import("./inbox.mjs");
+  const there = waiting(input.session_id, CONFIG_DIR).filter(({ words }) => typeof words.own === "string");
+  if (!RUN && there.length && modNow(input)?.yours) {
+    // Prtl hears first what Claude said last: only then it can tell whether these still answer it.
+    await Promise.all([post(), status(cfg, input, "Stop")]);
+    const { went, left } = await asYours(cfg, input, there.map(({ words }) => words.own), there.map(({ words }) => ({ own: words.own, paths: words.attachments ?? [] })));
+    for (const { file, words } of there) if (went.includes(words.own) || (!went.length && !left.includes(words.own))) rmSync(file, { force: true });
+    // Given as the owner's: what's left waits for a step in the turn they began.
+    if (went.length || (!left.length && !modNow(input))) return;
+  }
   // The owner's message from Prtl that hasn't reached it yet: it goes on instead of stopping (and there's no result).
-  const queued = await takeMessages(input.session_id, input.cwd);
+  // In a chat Prtl started, the owner's own stay where they are: Prtl sends them as the next turn, in their words.
+  // A server from before that (it went back a version) doesn't: then they go here, with the label, or they'd stay for good.
+  const sends = RUN && waiting(input.session_id, CONFIG_DIR).some(({ words }) => words.at_end === true) && has(await serverMeta(cfg, { fresh: true }), "own_words");
+  const queued = await takeMessages(input.session_id, input.cwd, sends ? (v) => v.at_end === true : undefined);
   if (queued) {
-    if (RUN || (await sharing(cfg))) await postMessages(cfg, input);
+    if (RUN || (!posted && (await sharing(cfg)))) await postMessages(cfg, input);
     const coordinator = queued.from === "lead";
     const reason = (await import("./inbox.mjs")).wordsOf(queued, "finishing");
     if (!RUN) return rewake(reason);
     return out({ decision: "block", reason, systemMessage: `${SIGN}Delivered ${!queued.text ? "the owner's answer" : `a message from ${coordinator ? "the project's coordinator" : "the owner"}`}` });
   }
-  const last = String(input.last_assistant_message ?? "").trim();
   if (RUN) {
+    const left = waiting(input.session_id, CONFIG_DIR).flatMap(({ words }) => (words.at_end === true ? [words.event_seq] : []));
     // A Prtl request: its last message is the result, and the owner replies from the request's page.
     await Promise.all([
       status(cfg, input, "Stop"),
       (async () => {
         await postMessages(cfg, input, { skip: last });
-        await runEvent(cfg, { kind: "result", text: last });
+        await runEvent(cfg, { kind: "result", text: last, data: { left, uuid: await name() } });
       })(),
     ]);
     return;
   }
-  // Any other session shows in Prtl as a terminal chat; that post runs beside the question to the phone.
-  const posting = (async () => {
-    if (!(await sharing(cfg))) return;
-    await postMessages(cfg, input, { skip: last });
-    if (last) await chatEvent(cfg, input, { kind: "result", text: last.slice(0, 60_000) });
-  })();
+  const posting = post();
   // This hook waits for a reply anyway, so a final answer that couldn't go out goes from here, agent or no agent.
   const again = setInterval(() => chatOf(input) && deliver(cfg, chatOf(input)), 20_000);
   try {
     const [, m] = await Promise.all([status(cfg, input, "Stop"), me(cfg)]);
-    const env = await askAndWait(cfg, stopAsk(input, m), LONG_WAIT_S, await serverMeta(cfg));
-    const reply = stopReply(env);
+    const env = await askAndWait(cfg, stopAsk(input, m, await name()), LONG_WAIT_S, await serverMeta(cfg));
+    // What the owner wrote goes in as they wrote it; "No" too, when Claude asked something.
+    let reply = stopReply(env);
+    if (env?.own && env.status === "answered" && (reply || (/^(no|nope)[.!]?$/i.test(String(env.answer?.text ?? "").trim()) && asksSomething(last)))) {
+      await posting;
+      const { went, left } = await asYours(cfg, input, [env.own]);
+      if (went.length || !left.length) return;
+      reply = repliedFrom(env);
+    }
     if (reply) rewake(reply.reason);
   } finally {
     clearInterval(again);
@@ -1175,10 +1175,12 @@ const HOOKS = {
   },
   async UserPromptSubmit(cfg, input) {
     // What you type at a terminal is a line in that session's chat (a Prtl request's own prompt is already there).
+    // One Prtl submitted is in the chat already, and what Claude Code or a hook wrote, nobody typed.
+    const typed = whoBegan(input) === "person" && !/^\s*<(task-notification|system-reminder)>/.test(input.prompt ?? "");
     const prompt = typeof input.prompt === "string" ? input.prompt.trim().slice(0, 4000) : "";
     await Promise.all([
-      status(cfg, input, "UserPromptSubmit"),
-      !RUN && prompt && (async () => ((await sharing(cfg)) ? chatEvent(cfg, input, { kind: "prompt", text: prompt }) : undefined))(),
+      status(cfg, input, "UserPromptSubmit", undefined, input.prompt_id ? { turn: input.prompt_id } : {}),
+      !RUN && prompt && typed && (async () => ((await sharing(cfg)) ? chatEvent(cfg, input, { kind: "prompt", text: prompt }) : undefined))(),
     ]);
   },
   /** A tool ran: its words and step go to the chat, and if its permission was approved in the terminal, the phone's copy is withdrawn. */
@@ -1200,12 +1202,22 @@ const HOOKS = {
   },
   async SessionEnd(cfg, input) {
     const ended = { kind: "ended", data: { reason: input.reason ?? null } };
-    await Promise.all([status(cfg, input, "SessionEnd"), RUN ? runEvent(cfg, ended) : (await sharing(cfg)) ? chatEvent(cfg, input, { ...ended, data: { ...ended.data, pid: claudePid() } }) : undefined]);
+    if (safeId(input.session_id)) for (const kind of ["mod", "ask", "said"]) rmSync(own(input.session_id, kind), { force: true });
+    // Stopped in the middle of a step: what Claude said before it goes first. No other hook sends that.
+    const goodbye = async () => {
+      if (!RUN && !(await sharing(cfg))) return;
+      saveMessages(cfg, input);
+      return RUN ? runEvent(cfg, ended) : chatEvent(cfg, input, { ...ended, data: { ...ended.data, pid: claudePid() } });
+    };
+    await Promise.all([status(cfg, input, "SessionEnd"), goodbye()]);
   },
 
   /** Catch-up: tell a new session about answers that arrived after the last one ended. */
   async SessionStart(cfg, input) {
     const from_run = RUN && input.source === "clear" && safeId(input.session_id) ? noteCleared(input.session_id) : null;
+    try {
+      mkdirSync(join(CONFIG_DIR, "own"), { recursive: true, mode: 0o700 }); // the mod writes there
+    } catch {}
     let branch = null;
     try {
       branch = execFileSync("git", ["-C", input.cwd ?? ".", "branch", "--show-current"], { encoding: "utf8", timeout: 2000, stdio: ["ignore", "pipe", "ignore"] }).trim() || null;
@@ -1646,7 +1658,8 @@ function wentBack(env) {
 const CHECK_IN = /^Claude finished( in .+)?\. Keep going\?$/;
 
 /** "Keep going?" when Claude finishes; a long last message becomes a markdown block. */
-function stopAsk(input, m) {
+/** `said`: the transcript's name for the words it shows. */
+function stopAsk(input, m, said = null) {
   const last = String(input.last_assistant_message ?? "").trim();
   const project = projectOf(input.cwd);
   const long = last.length > 600;
@@ -1658,7 +1671,7 @@ function stopAsk(input, m) {
     route: { kind: "hook" },
     expires_in: `${LONG_WAIT_S}s`,
     if_unanswered: "skip",
-    context: contextFor(input, "Stop", m.machine),
+    context: { ...contextFor(input, "Stop", m.machine), ...(input.prompt_id ? { turn: input.prompt_id } : {}), ...(said ? { said } : {}) },
   };
 }
 
@@ -1668,7 +1681,12 @@ const STOP_WORDS = /^(stop|stop here|done|that'?s all|no|nope|that'?s it)[.!]?$/
 function stopReply(env) {
   if (!env || env.status !== "answered") return null;
   const text = String(env.answer?.text ?? "").trim();
-  if (!text || STOP_WORDS.test(text)) return null;
+  return !text || STOP_WORDS.test(text) ? null : repliedFrom(env);
+}
+/** Is there a question in it? (shared/src/questions.ts has the rule for more than that.) */
+const asksSomething = (text) => /\?(?=[\s"'”’)*_]|$)/.test(text.replace(/```[\s\S]*?(```|$)/g, "").replace(/`[^`\n]*`/g, ""));
+function repliedFrom(env) {
+  const text = String(env.answer?.text ?? "").trim();
   return { decision: "block", reason: `The user replied from their phone (Prtl) and wants you to keep going. Their reply, in their own words: ${text}`, systemMessage: `${SIGN}Replied${answeredWhere(env)}` };
 }
 
@@ -2091,10 +2109,22 @@ async function uploadShareMedia(cfg, args) {
   else delete args.media;
 }
 
-/** mark_outcome's proof: a local screenshot or recording uploads here, like share_result's. */
+/** What a test or a command printed: text, whatever the file calls itself. */
+const OUTPUT_FILE = /\.(txt|log|out)$/i;
+const MAX_OUTPUT_BYTES = 1_000_000;
+
+/** mark_outcome's proof: a local screenshot, recording or text file uploads here, like share_result's. */
 async function uploadProof(cfg, args) {
-  const proof = typeof args.proof === "string" ? { path: args.proof } : args.proof;
+  const proof = typeof args.proof === "string" && !isRef(args.proof) ? { path: args.proof } : args.proof;
   if (!proof?.path || proof.ref) return;
+  if (OUTPUT_FILE.test(proof.path)) {
+    const abs = resolve(process.cwd(), String(proof.path).replace(/^~(?=\/)/, homedir()));
+    if (!existsSync(abs) || !statSync(abs).isFile()) throw new FileProblem(`Prtl couldn't find ${proof.path} (looked in the working folder).`);
+    const bytes = statSync(abs).size;
+    if (bytes > MAX_OUTPUT_BYTES) throw new FileProblem(`${proof.path} is ${sizeText(bytes)}; Prtl takes text up to ${sizeText(MAX_OUTPUT_BYTES)}. Send only the part that shows it.`);
+    args.proof = { ref: await blobUploader(cfg)({ abs, mime: "text/plain" }) };
+    return;
+  }
   const holder = { media: [{ path: proof.path }] };
   await uploadShareMedia(cfg, holder);
   args.proof = { ref: holder.media[0].ref };

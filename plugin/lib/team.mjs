@@ -9,6 +9,7 @@ import { homedir, networkInterfaces, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { gunzipSync, gzipSync } from "node:zlib";
+import { transcriptPath } from "./said.mjs";
 
 const out = (cmd, args, opts = {}) =>
   new Promise((res, rej) => {
@@ -130,8 +131,7 @@ export async function wakeMac({ mac, broadcast }, { port = 9, times = 4, gap = 7
 
 // ───────────────────────────── a chat's place: saved here, picked up there ─────────────────────────────
 
-/** Where Claude Code keeps a folder's conversations: the path with everything but letters and digits as "-". */
-export const transcriptPath = (cwd, session, home = homedir()) => join(home, ".claude", "projects", cwd.replace(/[^A-Za-z0-9]/g, "-"), `${session}.jsonl`);
+export { transcriptPath };
 const refOf = (runId) => `refs/prtl/${runId}`;
 /** The server takes files up to 12 MB. */
 const MAX_PART = 11_500_000;

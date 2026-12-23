@@ -617,11 +617,3 @@ export async function openPreview({ run_id, url }, { log = () => {}, drivers = D
 export async function endPreviews() {
   await Promise.all([...open.values()].map((p) => p.end("The Mac's Prtl agent stopped")));
 }
-
-/** What an agent's copy needs beside live.mjs (launchd runs it from ~/.config/prtl). */
-export function copyDriver(to) {
-  const src = driverSource();
-  if (!src || resolve(src) === resolve(to)) return;
-  if (existsSync(to) && statSync(to).isDirectory()) rmSync(to, { recursive: true, force: true });
-  cpSync(src, to, { recursive: true });
-}

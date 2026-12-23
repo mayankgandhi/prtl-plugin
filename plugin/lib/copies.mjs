@@ -23,6 +23,24 @@ const count = (n, one, many) => `${n} ${n === 1 ? one : many}`;
 
 export const repoTop = (path) => path.split("/.claude/worktrees/")[0];
 
+/** The files changed here since the last commit, without Prtl's and Claude Code's own. */
+async function changed(path, opts) {
+  return (await sh("git", ["-C", path, "status", "--porcelain", "-z", "--untracked-files=all"], opts))
+    .split("\0")
+    .filter((l) => l.length > 3 && /^[ MADRCTU?!]{2} /.test(l))
+    .map((l) => l.slice(3))
+    .filter((f) => !HOUSEKEEPING.some((h) => f === h || f.startsWith(h)));
+}
+
+/**
+ * How many changed files a request's own worktree holds, for the server to say what a stop left ({files}). Nothing
+ * for any other folder, where they may be yours, and when git can't say soon: the stop is heard of first.
+ */
+export async function filesLeft(path) {
+  if (!path || !OURS.test(path) || !existsSync(path)) return {};
+  return changed(path, { timeout: 5000 }).then((f) => ({ files: f.length }), () => ({}));
+}
+
 /**
  * What would be lost with this worktree, in words ("2 files aren't committed"); null when everything in it is saved:
  * committed, and pushed (or merged as it is, when the pull request's branch is already gone). When in doubt, it says so:
@@ -30,11 +48,7 @@ export const repoTop = (path) => path.split("/.claude/worktrees/")[0];
  */
 export async function unsaved(path, branch) {
   try {
-    const files = (await git(path, "status", "--porcelain", "-z", "--untracked-files=all"))
-      .split("\0")
-      .filter((l) => l.length > 3 && /^[ MADRCTU?!]{2} /.test(l))
-      .map((l) => l.slice(3))
-      .filter((f) => !HOUSEKEEPING.some((h) => f === h || f.startsWith(h)));
+    const files = await changed(path);
     if (files.length) return `${count(files.length, "file isn't", "files aren't")} committed`;
     // With nowhere to push to, what's only on this worktree's branch counts.
     const elsewhere = (await git(path, "remote")).trim() ? ["--remotes"] : [...(branch ? [`--exclude=${branch}`] : []), "--branches"];
